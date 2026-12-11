@@ -2246,3 +2246,56 @@ up to 30 minutes and fails if the command has not succeeded.
   it adds a second write path to the one process that must never fail, to solve
   what an index solves.
 - *A bigger instance.* Treats the symptom. See above.
+
+## ADR-0052: The cloud collector polls every 15 seconds
+
+**Status:** Accepted
+
+**Context.** For a while the laptop and the cloud host both collected, each
+polling every 30 seconds. Merging their GPS for Nov 30 to Dec 6 showed that 446k
+of the laptop's 1.95M positions (23%) were not on the cloud host. They were
+spread over 159 of 165 hours, so they were not outages. Of a 2,000 row sample,
+only 10 had a cloud ping for the same vehicle within 5 seconds, so they were not
+near-duplicates either. The two collectors polled at different moments and each
+caught vehicle reports the other missed. Separately, the cloud host's
+`poll_log` recorded no `skipped_unchanged` polls in a 24 hour window: the feed
+header changed on every 30 second poll. Together that says the feed refreshes
+faster than we were sampling it.
+
+**Decision.** `POLL_INTERVAL_SECONDS=15` on the cloud host. The laptop collector
+is retired, so the extra density comes from one writer polling more often rather
+than from two writers whose histories have to be merged.
+
+**Why it matters for the metric.** Phase 3 interpolates the moment a vehicle
+crossed each stop from the pings either side of it. Denser pings shrink that gap
+(`ping_gap_seconds`), which tightens the ground truth that every MAE number is
+measured against.
+
+**Costs.**
+
+- Twice the requests: 8 a minute across both feeds, about 11.5k a day. The MTS
+  developer terms set no numeric limit, only that MTS "reserves the right to
+  limit the rate". If `poll_log` shows `http_error` rising above its 30 second
+  baseline (about 3.7% of polls), back off to 20.
+- Up to twice the `vehicle_positions` rows. `predictions` is change-only with a
+  30 second threshold (ADR-0017), so it does not double.
+- The HTTP read timeout is derived from the interval (`interval * 0.8`), so it
+  drops from 20s to 12s. Slower responses will now count as failures and go
+  through backoff.
+
+**How it was applied.** Live, by editing `/opt/ontime-sd/.env` on the host and
+restarting the collector, on 2026-12-11. The change to `infra/user_data.sh` only
+keeps a rebuilt host consistent. `user_data_replace_on_change = true` means a
+`terraform apply` of this change replaces the instance. The data volume survives
+that, but collection stops for the minutes the new instance takes to boot, and
+that hole can never be backfilled. So this is not applied by itself; it rides
+along with the next change that needs a rebuild anyway.
+
+**Rejected.**
+
+- *Keep the laptop as a second collector and merge periodically.* The merge only
+  runs while the laptop is awake, and two writers produce two partial histories
+  (see the cutover ADR). One collector polling faster gets the same density.
+- *Poll every 5 or 10 seconds.* There is no evidence yet that the feed refreshes
+  that fast, and it multiplies requests against a limit MTS has not published.
+  Measure the share of unchanged polls at 15 seconds first.
