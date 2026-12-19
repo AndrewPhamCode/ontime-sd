@@ -1,0 +1,335 @@
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+import { ICON_MTS_BUS, ICON_MTS_TROLLEY, registerVehicleArt } from './vehicleArt';
+import { distanceAt, pointAt, slicePath, smoothBearing } from '../lib/replay';
+import { addStreetFurniture, applyDriveStyle } from './driveStyle';
+import { nextStopIndex, type DriveModel } from './model';
+import type { VehicleLayer } from './vehicleLayer';
+
+const BASEMAP = 'https://tiles.openfreemap.org/styles/dark';
+
+const PITCH = 64;
+const ZOOM = 17.4;
+// How quickly the camera swings to the bus's heading. A time constant, so the
+// feel is the same at 60 and 144 Hz.
+const BEARING_TAU_MS = 450;
+// Where the bus sits on screen: the fraction of the height reserved above the
+// centre. Pushes the bus into the lower third so the road ahead fills the view.
+const LOOK_AHEAD = 0.38;
+const ROUTE_STEP_METRES = 6;
+
+const ROUTE_BEHIND = 'rgba(120, 140, 170, 0.35)';
+const ROUTE_AHEAD = '#4da3ff';
+const ROUTE_GLOW = 'rgba(77, 163, 255, 0.55)';
+
+export interface DriveMapHandle {
+  update: (t: number, dtMs: number) => void;
+}
+
+interface Props {
+  model: DriveModel | null;
+  trolley: boolean;
+}
+
+/** The cinematic map: dark basemap, extruded buildings, a glowing route, and a
+ *  camera that chases the bus. It owns no playback state. The clock calls
+ *  `update(t)` every frame and everything here follows from that one number. */
+export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
+  { model, trolley },
+  handle,
+) {
+  const container = useRef<HTMLDivElement | null>(null);
+  const map = useRef<maplibregl.Map | null>(null);
+  const [ready, setReady] = useState(false);
+
+  const modelRef = useRef(model);
+  modelRef.current = model;
+  const camBearing = useRef<number | null>(null);
+  const lastArgs = useRef<[number, number] | null>(null);
+  const shownDistance = useRef(-1e9);
+  const shownNext = useRef(-2);
+  // Null until the 3D layer has loaded, or for good if it cannot (no WebGL,
+  // reduced motion). The 2D sprites stay as the fallback.
+  const vehicle3d = useRef<VehicleLayer | null>(null);
+
+  useEffect(() => {
+    if (!container.current || map.current) return;
+    const instance = new maplibregl.Map({
+      container: container.current,
+      style: BASEMAP,
+      center: [-117.2, 32.8],
+      zoom: ZOOM,
+      pitch: PITCH,
+      // The camera is driven by the replay, so a drag or scroll would fight it.
+      interactive: false,
+      attributionControl: { compact: true },
+      maxPitch: 75,
+    });
+
+    const applyPadding = () => {
+      instance.setPadding({
+        top: instance.getContainer().clientHeight * LOOK_AHEAD,
+        right: 0,
+        bottom: 0,
+        left: 0,
+      });
+    };
+
+    instance.on('load', () => {
+      instance.resize();
+      applyPadding();
+
+      // The look lives in driveStyle.ts: the basemap is hidden and the roads,
+      // buildings and ground are redrawn from its tiles.
+      applyDriveStyle(instance);
+      void addStreetFurniture(instance, 'buildings-3d');
+
+      registerVehicleArt(instance);
+
+      // Two features, split at the bus: the road already driven (dim) and the
+      // road still to come (lit). Split in our own distance units rather than
+      // with a line-progress gradient, so it matches the bus exactly.
+      instance.addSource('route', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      const line = (id: string, side: string, width: number, blur: number, color: string) =>
+        instance.addLayer({
+          id,
+          type: 'line',
+          source: 'route',
+          filter: ['==', ['get', 'side'], side],
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
+          paint: {
+            'line-width': ['interpolate', ['linear'], ['zoom'], 12, width / 3, 17, width],
+            'line-blur': blur,
+            'line-color': color,
+          },
+        });
+      line('route-behind', 'behind', 7, 0, ROUTE_BEHIND);
+      line('route-glow', 'ahead', 24, 10, ROUTE_GLOW);
+      line('route-line', 'ahead', 9, 0, ROUTE_AHEAD);
+
+      instance.addSource('stops', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      instance.addLayer({
+        id: 'stops-ring',
+        type: 'circle',
+        source: 'stops',
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 12, 3, 17, 8],
+          'circle-color': '#0e1420',
+          'circle-stroke-color': '#7fd1ff',
+          'circle-stroke-width': 2,
+          'circle-pitch-alignment': 'map',
+        },
+      });
+      instance.addLayer({
+        id: 'stops-next',
+        type: 'circle',
+        source: 'stops',
+        filter: ['==', ['get', 'seq'], -1],
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 12, 6, 17, 15],
+          'circle-color': 'rgba(255, 255, 255, 0.12)',
+          'circle-stroke-color': '#ffffff',
+          'circle-stroke-width': 2.5,
+          'circle-pitch-alignment': 'map',
+        },
+      });
+      instance.addLayer({
+        id: 'stop-labels',
+        type: 'symbol',
+        source: 'stops',
+        minzoom: 14,
+        layout: {
+          'text-field': ['get', 'name'],
+          'text-font': ['Noto Sans Regular'],
+          'text-size': 12,
+          'text-offset': [0, 1.2],
+          'text-anchor': 'top',
+          'text-max-width': 9,
+          'text-optional': true,
+        },
+        paint: {
+          'text-color': '#cfe6ff',
+          'text-halo-color': '#0b1019',
+          'text-halo-width': 1.6,
+        },
+      });
+
+      instance.addSource('bus', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      // A soft pool of light under the vehicle: the thing that reads as "this is
+      // the car" in the Tesla view.
+      instance.addLayer({
+        id: 'bus-glow',
+        type: 'circle',
+        source: 'bus',
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 12, 14, 17, 46],
+          'circle-color': 'rgba(77, 163, 255, 0.4)',
+          'circle-blur': 1,
+          'circle-pitch-alignment': 'map',
+        },
+      });
+      // One layer per vehicle type: MapLibre cannot nest a per-feature choice
+      // inside a zoom curve, and the trolley is longer so it is drawn smaller.
+      for (const [id, isTrolley, image, near, far] of [
+        ['bus', false, ICON_MTS_BUS, 0.8, 1.9],
+        ['trolley', true, ICON_MTS_TROLLEY, 0.6, 1.4],
+      ] as const) {
+        instance.addLayer({
+          id,
+          type: 'symbol',
+          source: 'bus',
+          filter: ['==', ['get', 'trolley'], isTrolley],
+          layout: {
+            'icon-image': image,
+            'icon-size': ['interpolate', ['linear'], ['zoom'], 12, near, 17, far],
+            'icon-allow-overlap': true,
+            'icon-ignore-placement': true,
+            'icon-rotate': ['get', 'heading'],
+            // Lies flat on the road and turns with the map, rather than standing
+            // up facing the camera.
+            'icon-rotation-alignment': 'map',
+            'icon-pitch-alignment': 'map',
+          },
+        });
+      }
+
+      // Three.js is loaded on demand so it stays out of the main map's bundle.
+      const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      if (!reduced) {
+        import('./vehicleLayer')
+          .then(({ createVehicleLayer }) => {
+            if (map.current !== instance) return;
+            const vehicle = createVehicleLayer();
+            instance.addLayer(vehicle.layer);
+            vehicle3d.current = vehicle;
+            for (const id of ['bus', 'trolley'])
+              instance.setLayoutProperty(id, 'visibility', 'none');
+            const [t, dt] = lastArgs.current ?? [0, 1e6];
+            updateRef.current(t, dt);
+          })
+          .catch(() => {
+            vehicle3d.current = null;
+          });
+      }
+
+      setReady(true);
+    });
+
+    const observer = new ResizeObserver(() => {
+      instance.resize();
+      if (instance.loaded()) applyPadding();
+    });
+    observer.observe(container.current);
+    map.current = instance;
+    return () => {
+      observer.disconnect();
+      instance.remove();
+      map.current = null;
+      vehicle3d.current = null;
+      setReady(false);
+    };
+  }, []);
+
+  const update = (t: number, dtMs: number) => {
+    lastArgs.current = [t, dtMs];
+    const instance = map.current;
+    const m = modelRef.current;
+    if (!instance || !ready || !m) return;
+
+    const distance = distanceAt(m.track, t);
+    const here = pointAt(m.track.path, distance);
+
+    const fresh = camBearing.current === null || dtMs >= 1e5;
+    camBearing.current = fresh
+      ? here.heading
+      : smoothBearing(
+          camBearing.current!,
+          here.heading,
+          1 - Math.exp(-dtMs / BEARING_TAU_MS),
+        );
+
+    (instance.getSource('bus') as maplibregl.GeoJSONSource | undefined)?.setData({
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [here.lon, here.lat] },
+      properties: { heading: here.heading, trolley },
+    });
+
+    vehicle3d.current?.setPose(here.lon, here.lat, here.heading, trolley);
+
+    instance.jumpTo({
+      center: [here.lon, here.lat],
+      bearing: camBearing.current,
+      pitch: PITCH,
+      zoom: ZOOM,
+    });
+
+    // Re-slicing the road re-tiles it, so it is done in steps of a few metres
+    // rather than every frame.
+    if (Math.abs(distance - shownDistance.current) > ROUTE_STEP_METRES) {
+      shownDistance.current = distance;
+      const path = m.track.path;
+      (instance.getSource('route') as maplibregl.GeoJSONSource | undefined)?.setData({
+        type: 'FeatureCollection',
+        features: [
+          ['behind', slicePath(path, 0, distance)],
+          ['ahead', slicePath(path, distance, path.length)],
+        ].map(([side, coords]) => ({
+          type: 'Feature' as const,
+          geometry: {
+            type: 'LineString' as const,
+            coordinates: (coords as [number, number][]).map((c) => [c[0], c[1]]),
+          },
+          properties: { side },
+        })),
+      });
+    }
+
+    const next = nextStopIndex(m.stops, t);
+    const nextSeq = next >= 0 ? m.stops[next]!.seq : -1;
+    if (nextSeq !== shownNext.current) {
+      shownNext.current = nextSeq;
+      instance.setFilter('stops-next', ['==', ['get', 'seq'], nextSeq]);
+      instance.setFilter('stop-labels', ['>=', ['get', 'seq'], nextSeq]);
+    }
+  };
+
+  const updateRef = useRef(update);
+  updateRef.current = update;
+  useImperativeHandle(handle, () => ({ update: (t, dt) => updateRef.current(t, dt) }), []);
+
+  // New trip: load its road and stops, then put the camera at the start.
+  useEffect(() => {
+    const instance = map.current;
+    if (!instance || !ready) return;
+    const stops = instance.getSource('stops') as maplibregl.GeoJSONSource | undefined;
+
+    stops?.setData({
+      type: 'FeatureCollection',
+      features: (model?.stops ?? []).map((s) => ({
+        type: 'Feature' as const,
+        geometry: { type: 'Point' as const, coordinates: [s.lon, s.lat] },
+        properties: { seq: s.seq, name: s.name },
+      })),
+    });
+
+    camBearing.current = null;
+    shownDistance.current = -1e9;
+    shownNext.current = -2;
+    const [t, dt] = lastArgs.current ?? [model?.track.start ?? 0, 1e6];
+    updateRef.current(t, dt);
+  }, [model, ready]);
+
+  return (
+    <div ref={container} className="drive-map" style={{ position: 'absolute', inset: 0 }} />
+  );
+});
