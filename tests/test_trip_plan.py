@@ -1,4 +1,4 @@
-"""Trip planning: which stop, which bus, and when to be there. See ADR-0052.
+"""Trip planning: which stop, which bus, and when to be there. See ADR-0053.
 
 The pure arithmetic is tested directly. The endpoint is tested against a real
 Postgres with a tiny timetable laid out around UCSD, with every time placed
@@ -463,7 +463,7 @@ async def test_direct_rides_are_found_through_indexes(conn: asyncpg.Connection) 
     """Neither side of the stop_times self join may scan the timetable.
 
     On the real feed the planner boards through stop_times_stop_idx and alights
-    through the primary key (24 ms, ADR-0052). On these empty tables it may reach
+    through the primary key (24 ms, ADR-0053). On these empty tables it may reach
     the same rows from the calendar side instead, so the property pinned is the
     absence of a sequential scan rather than one particular index.
     """

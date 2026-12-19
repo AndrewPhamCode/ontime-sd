@@ -3,7 +3,7 @@
 Direct rides only, one bus or trolley from a stop near the origin to a stop near
 the destination. The database work lives in the API; this module holds the parts
 that are pure arithmetic and decisions, so they can be tested without one. See
-DESIGN.md ADR-0052.
+DESIGN.md ADR-0053.
 
 The answer a rider acts on is "be at the stop by", and the failure that strands
 them is a bus that comes early. So that time is the departure estimate minus a

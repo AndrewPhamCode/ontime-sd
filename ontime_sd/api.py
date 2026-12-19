@@ -413,7 +413,7 @@ def validate_source(source: str) -> str:
 
 # --- trip planning -----------------------------------------------------------
 #
-# Direct rides only, see ADR-0052. The pure decisions live in trip_plan.py; what
+# Direct rides only, see ADR-0053. The pure decisions live in trip_plan.py; what
 # is here is the database work.
 
 # Stops in a lat/lon box, for the nearest stop search. Stations (location_type 1)
@@ -1217,7 +1217,7 @@ def create_app(settings: Settings | None = None, pool: asyncpg.Pool | None = Non
         """Which stop to walk to, which bus to take, and when to be at the stop.
 
         Direct rides only. "Be at the stop by" is the departure estimate minus a
-        margin from the route's measured early tail, see ADR-0052.
+        margin from the route's measured early tail, see ADR-0053.
         """
         now = datetime.now(tz=UTC)
         if arrive_by is not None:

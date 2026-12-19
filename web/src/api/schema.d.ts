@@ -214,7 +214,7 @@ export interface paths {
          * @description Which stop to walk to, which bus to take, and when to be at the stop.
          *
          *     Direct rides only. "Be at the stop by" is the departure estimate minus a
-         *     margin from the route's measured early tail, see ADR-0052.
+         *     margin from the route's measured early tail, see ADR-0053.
          */
         get: operations["plan_trip_api_trip_plan_get"];
         put?: never;
