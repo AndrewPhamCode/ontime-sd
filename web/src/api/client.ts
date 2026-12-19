@@ -22,6 +22,11 @@ export type Vehicle = Schemas['Vehicle'];
 export type StopUpcoming = Schemas['StopUpcoming'];
 export type UpcomingArrival = Schemas['UpcomingArrival'];
 export type StopSearchResult = Schemas['StopSearchResult'];
+export type ReplayTripSummary = Schemas['ReplayTripSummary'];
+export type ReplayTrip = Schemas['ReplayTrip'];
+export type ReplayStop = Schemas['ReplayStop'];
+export type ReplayPing = Schemas['ReplayPing'];
+
 export type TripPlan = Schemas['TripPlan'];
 export type TripOption = Schemas['TripOption'];
 
@@ -105,6 +110,9 @@ export const api = {
       })}`,
     ),
   vehicles: () => get<Vehicle[]>('/api/vehicles'),
+  replayTrips: () => get<ReplayTripSummary[]>('/api/replay/trips'),
+  replayTrip: (startDate: string, tripId: string) =>
+    get<ReplayTrip>(`/api/replay/trips/${startDate}/${encodeURIComponent(tripId)}`),
   upcoming: (stopId: string, p: Params) =>
     get<StopUpcoming>(
       `/api/stops/${encodeURIComponent(stopId)}/upcoming?${query({

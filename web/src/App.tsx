@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
 import { Analysis } from './views/Analysis';
+import { Drive } from './views/Drive';
 import { MapApp } from './views/MapApp';
 import { SettingsProvider, useSettings } from './settings/SettingsContext';
 import { SettingsPanel } from './settings/SettingsPanel';
 import { isModified } from './settings/settings';
 
-type Tab = 'map' | 'analysis';
+type Tab = 'map' | 'drive' | 'analysis';
 type Theme = 'light' | 'dark';
 
 function useTheme(): [Theme, () => void] {
@@ -55,6 +56,14 @@ function Shell() {
             </button>
             <button
               role="tab"
+              aria-selected={tab === 'drive'}
+              className={tab === 'drive' ? 'tab active' : 'tab'}
+              onClick={() => setTab('drive')}
+            >
+              Drive
+            </button>
+            <button
+              role="tab"
               aria-selected={tab === 'analysis'}
               className={tab === 'analysis' ? 'tab active' : 'tab'}
               onClick={() => setTab('analysis')}
@@ -89,6 +98,8 @@ function Shell() {
 
       {tab === 'map' ? (
         <MapApp onShowEvidence={() => setTab('analysis')} />
+      ) : tab === 'drive' ? (
+        <Drive />
       ) : (
         <div className="scroll-area">
           <Analysis onOpenSettings={() => setSettingsOpen(true)} />

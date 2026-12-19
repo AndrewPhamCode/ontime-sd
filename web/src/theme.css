@@ -1127,3 +1127,266 @@ body,
 .trip-marker-alight {
   border-color: var(--series-segment);
 }
+
+/* Drive mode. Always dark, whatever the page theme: it is a night-driving view. */
+.drive {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: #0c0f13;
+  color: #e8eef8;
+  font-variant-numeric: tabular-nums;
+}
+
+.drive-map {
+  position: absolute;
+  inset: 0;
+}
+
+/* Fades the far edge of the pitched map into the sky, standing in for fog. */
+.drive-haze {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 34%;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    #0c0f13 0%,
+    rgba(12, 15, 19, 0.85) 30%,
+    transparent 100%
+  );
+}
+
+.drive small {
+  color: #8da0bb;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.drive-top {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+}
+
+.drive-route {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px 10px 10px;
+  border-radius: 14px;
+  background: rgba(14, 20, 32, 0.72);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.drive-route strong {
+  display: block;
+  font-size: 15px;
+}
+
+.drive-badge {
+  min-width: 44px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: #4da3ff;
+  color: #06101f;
+  font-weight: 700;
+  font-size: 18px;
+  text-align: center;
+}
+
+.drive-speed {
+  position: absolute;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  text-shadow: 0 2px 18px rgba(0, 0, 0, 0.6);
+}
+
+.drive-speed-n {
+  font-size: 64px;
+  font-weight: 300;
+  line-height: 1;
+}
+
+.drive-speed-u {
+  font-size: 14px;
+  color: #8da0bb;
+}
+
+.drive-next {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  width: 290px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: rgba(14, 20, 32, 0.72);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.drive-next > strong {
+  font-size: 18px;
+  line-height: 1.2;
+}
+
+.drive-eta {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.drive-eta b {
+  display: block;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.drive-eta b.win {
+  color: #5be08f;
+}
+
+.drive-foot {
+  text-transform: none !important;
+  letter-spacing: 0 !important;
+}
+
+.drive-result {
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.drive-controls {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 16px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: rgba(14, 20, 32, 0.78);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.drive-play {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: none;
+  background: #4da3ff;
+  color: #06101f;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.drive-scrub {
+  position: relative;
+  flex: 1;
+  padding-bottom: 10px;
+}
+
+.drive-scrub input {
+  width: 100%;
+  accent-color: #4da3ff;
+}
+
+.drive-ticks {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 6px;
+  pointer-events: none;
+}
+
+.drive-ticks i {
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  border-radius: 50%;
+  background: #4d5d78;
+}
+
+.drive-ticks i.done {
+  background: #7fd1ff;
+}
+
+.drive-speeds {
+  display: flex;
+  gap: 4px;
+}
+
+.drive-speeds button {
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: transparent;
+  color: #cfdcef;
+  cursor: pointer;
+}
+
+.drive-speeds button.active {
+  background: rgba(77, 163, 255, 0.22);
+  border-color: #4da3ff;
+  color: #fff;
+}
+
+.drive-select {
+  max-width: 240px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #0e1420;
+  color: #e8eef8;
+}
+
+.drive-note {
+  position: absolute;
+  left: 50%;
+  top: 45%;
+  transform: translateX(-50%);
+  padding: 10px 16px;
+  border-radius: 12px;
+  background: rgba(14, 20, 32, 0.85);
+  color: #cfdcef;
+}
+
+@media (max-width: 760px) {
+  .drive-next {
+    top: auto;
+    bottom: 96px;
+    left: 16px;
+    right: 16px;
+    width: auto;
+  }
+
+  .drive-speed {
+    top: 84px;
+  }
+
+  .drive-speed-n {
+    font-size: 44px;
+  }
+
+  .drive-select {
+    display: none;
+  }
+}

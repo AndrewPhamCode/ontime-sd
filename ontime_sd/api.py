@@ -352,6 +352,62 @@ class RouteShape(BaseModel):
     points: list[ShapePoint]
 
 
+# --- drive mode replay -------------------------------------------------------
+#
+# A replay is one finished trip, read back from what the collector stored. It
+# reads `arrivals` and `prediction_errors` and computes neither, so the numbers on
+# screen are the same ones the evaluation scored.
+
+
+class ReplayTripSummary(BaseModel):
+    start_date: date
+    trip_id: str
+    route_id: str | None
+    route_short_name: str | None
+    route_type: int | None
+    headsign: str | None
+    started_at: datetime
+    ended_at: datetime
+    stops: int
+    pings: int
+
+
+class ReplayPing(BaseModel):
+    ts: datetime
+    lat: float
+    lon: float
+    bearing: float | None
+    speed: float | None
+
+
+class ReplayEta(BaseModel):
+    """What was predicted for one stop at one horizon, and how wrong it was."""
+
+    predicted_arrival: datetime
+    error_seconds: int
+
+
+class ReplayStop(BaseModel):
+    stop_sequence: int
+    stop_id: str
+    stop_name: str | None
+    lat: float
+    lon: float
+    arrived_at: datetime
+    # Predictions made 5 minutes before the bus really arrived, from the same
+    # prediction_errors rows the headline scores. Null where one was not made.
+    mts: ReplayEta | None
+    lgbm: ReplayEta | None
+
+
+class ReplayTrip(BaseModel):
+    summary: ReplayTripSummary
+    shape: list[ShapePoint]
+    stops: list[ReplayStop]
+    pings: list[ReplayPing]
+    eta_horizon_minutes: int
+
+
 # --- the ETA correction ------------------------------------------------------
 #
 # MTS's live prediction is adjusted by the bias we measured for that stop and
@@ -1458,6 +1514,211 @@ def create_app(settings: Settings | None = None, pool: asyncpg.Pool | None = Non
         if not rows:
             raise HTTPException(404, f"no shape for route {route_id}")
         return RouteShape(route_id=route_id, points=[ShapePoint(**dict(row)) for row in rows])
+
+    @app.get("/api/replay/trips", response_model=list[ReplayTripSummary])
+    async def replay_trips(
+        limit: int = Query(30, ge=1, le=100),
+        min_stops: int = Query(10, ge=2),
+    ) -> list[ReplayTripSummary]:
+        """Trips worth replaying: every stop observed within the label standard.
+
+        A trip qualifies only if all of its inferred arrivals have a ping gap at or
+        under TIGHT_LABEL_SECONDS, the same filter the headline uses. A replay of a
+        trip with interpolated guesses would show the viewer an arrival time we do
+        not trust.
+
+        It also has to be a good demo of the metric: it ran in daylight service
+        hours, and at least 70% of its stops have both an MTS and an LGBM prediction
+        made 5 minutes out, so the replay can show the two against what happened.
+
+        The list is spread across days. Taking simply the newest trips fills it
+        from the latest day alone, which hides that the model was scored over a
+        week, so each day contributes in turn (its newest trip, then its second
+        newest) until the limit, and the result is shown newest first.
+        """
+        rows = await db().fetch(
+            """
+            with good as (
+                select a.start_date, a.trip_id, a.feed_version,
+                       count(*) as stops,
+                       min(a.arrived_at) as started_at,
+                       max(a.arrived_at) as ended_at,
+                       min(a.vehicle_id) as vehicle_id
+                from arrivals a
+                group by a.start_date, a.trip_id, a.feed_version
+                having count(*) >= $2
+                   and max(a.ping_gap_seconds) <= $3
+                   and bool_and(a.ping_gap_seconds is not null)
+                   and extract(hour from min(a.arrived_at) at time zone $4)
+                       between 7 and 18
+            ), ranked as (
+                -- A bounded pool per day, so one busy day cannot crowd out the rest.
+                select *, row_number() over (
+                    partition by start_date order by ended_at desc
+                ) as day_rank
+                from good
+            ), pool as (
+                select * from ranked where day_rank <= $1 * 3
+            )
+            select g.start_date, g.trip_id, t.route_id, r.route_short_name,
+                   r.route_type, t.trip_headsign as headsign,
+                   g.started_at, g.ended_at, g.stops,
+                   (select count(*) from vehicle_positions v
+                     where v.trip_id = g.trip_id and v.start_date = g.start_date
+                       and v.lat is not null) as pings
+            from pool g
+            join lateral (
+                select count(*) as covered
+                from arrivals a2
+                where a2.start_date = g.start_date and a2.trip_id = g.trip_id
+                  and exists (
+                      select 1 from prediction_errors m
+                      where m.start_date = a2.start_date and m.trip_id = a2.trip_id
+                        and m.stop_sequence = a2.stop_sequence
+                        and m.horizon_minutes = 5 and m.source = 'mts')
+                  and exists (
+                      select 1 from prediction_errors l
+                      where l.start_date = a2.start_date and l.trip_id = a2.trip_id
+                        and l.stop_sequence = a2.stop_sequence
+                        and l.horizon_minutes = 5 and l.source = 'lgbm')
+            ) cov on cov.covered >= 0.7 * g.stops
+            join trips t on t.feed_version = g.feed_version and t.trip_id = g.trip_id
+            left join routes r on r.feed_version = g.feed_version
+                              and r.route_id = t.route_id
+            order by g.ended_at desc
+            """,
+            limit,
+            min_stops,
+            TIGHT_LABEL_SECONDS,
+            SERVICE_TZ.key,
+        )
+        # Dense pings make a smooth replay; sparse ones would teleport.
+        dense = [row for row in rows if row["pings"] >= row["stops"]]
+        # Round robin over days: everyone's newest trip, then everyone's second.
+        # `rows` is newest first, so counting as we go gives each trip its rank
+        # within its own day, among the trips that qualified.
+        seen: dict[date, int] = {}
+        ranked: list[tuple[int, Any]] = []
+        for row in dense:
+            seen[row["start_date"]] = seen.get(row["start_date"], 0) + 1
+            ranked.append((seen[row["start_date"]], row))
+        ranked.sort(key=lambda pair: (pair[0], -pair[1]["ended_at"].timestamp()))
+        chosen = sorted(
+            (row for _, row in ranked[:limit]), key=lambda r: r["ended_at"], reverse=True
+        )
+        return [ReplayTripSummary(**dict(row)) for row in chosen]
+
+    @app.get("/api/replay/trips/{start_date}/{trip_id}", response_model=ReplayTrip)
+    async def replay_trip(start_date: date, trip_id: str) -> ReplayTrip:
+        horizon = 5
+        head = await db().fetchrow(
+            """
+            select a.feed_version, t.route_id, t.shape_id, t.trip_headsign as headsign,
+                   r.route_short_name, r.route_type
+            from arrivals a
+            join trips t on t.feed_version = a.feed_version and t.trip_id = a.trip_id
+            left join routes r on r.feed_version = a.feed_version
+                              and r.route_id = t.route_id
+            where a.start_date = $1 and a.trip_id = $2
+            limit 1
+            """,
+            start_date,
+            trip_id,
+        )
+        if head is None:
+            raise HTTPException(404, f"no arrivals for trip {trip_id} on {start_date}")
+
+        stop_rows = await db().fetch(
+            """
+            select a.stop_sequence, a.stop_id, s.stop_name,
+                   s.stop_lat::float8 as lat, s.stop_lon::float8 as lon,
+                   a.arrived_at,
+                   m.predicted_arrival as mts_at, m.error_seconds as mts_error,
+                   l.predicted_arrival as lgbm_at, l.error_seconds as lgbm_error
+            from arrivals a
+            join stops s on s.feed_version = a.feed_version and s.stop_id = a.stop_id
+            left join prediction_errors m
+                   on m.start_date = a.start_date and m.trip_id = a.trip_id
+                  and m.stop_sequence = a.stop_sequence
+                  and m.horizon_minutes = $3 and m.source = 'mts'
+            left join prediction_errors l
+                   on l.start_date = a.start_date and l.trip_id = a.trip_id
+                  and l.stop_sequence = a.stop_sequence
+                  and l.horizon_minutes = $3 and l.source = 'lgbm'
+            where a.start_date = $1 and a.trip_id = $2
+            order by a.stop_sequence
+            """,
+            start_date,
+            trip_id,
+            horizon,
+        )
+        ping_rows = await db().fetch(
+            """
+            select ts, lat::float8 as lat, lon::float8 as lon,
+                   bearing::float8 as bearing, speed::float8 as speed
+            from vehicle_positions
+            where start_date = $1 and trip_id = $2
+              and lat is not null and lon is not null
+            order by ts
+            """,
+            start_date,
+            trip_id,
+        )
+        shape_rows = (
+            await db().fetch(
+                """
+                select shape_pt_lat::float8 as lat, shape_pt_lon::float8 as lon
+                from shapes
+                where feed_version = $1 and shape_id = $2
+                order by shape_pt_sequence
+                """,
+                head["feed_version"],
+                head["shape_id"],
+            )
+            if head["shape_id"]
+            else []
+        )
+
+        stops = [
+            ReplayStop(
+                stop_sequence=row["stop_sequence"],
+                stop_id=row["stop_id"],
+                stop_name=row["stop_name"],
+                lat=row["lat"],
+                lon=row["lon"],
+                arrived_at=row["arrived_at"],
+                mts=(
+                    ReplayEta(predicted_arrival=row["mts_at"], error_seconds=row["mts_error"])
+                    if row["mts_at"] is not None
+                    else None
+                ),
+                lgbm=(
+                    ReplayEta(predicted_arrival=row["lgbm_at"], error_seconds=row["lgbm_error"])
+                    if row["lgbm_at"] is not None
+                    else None
+                ),
+            )
+            for row in stop_rows
+        ]
+        summary = ReplayTripSummary(
+            start_date=start_date,
+            trip_id=trip_id,
+            route_id=head["route_id"],
+            route_short_name=head["route_short_name"],
+            route_type=head["route_type"],
+            headsign=head["headsign"],
+            started_at=stops[0].arrived_at,
+            ended_at=stops[-1].arrived_at,
+            stops=len(stops),
+            pings=len(ping_rows),
+        )
+        return ReplayTrip(
+            summary=summary,
+            shape=[ShapePoint(**dict(row)) for row in shape_rows],
+            stops=stops,
+            pings=[ReplayPing(**dict(row)) for row in ping_rows],
+            eta_horizon_minutes=horizon,
+        )
 
     return app
 

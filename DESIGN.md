@@ -2438,3 +2438,180 @@ Evaluation refreshes the summary for the days it scores. The units live in
 `user_data.sh`, because changing that file and running `terraform apply` replaces
 the instance. A new instance therefore gets the timer on its first deploy. Training
 and shipping a model stay on the laptop.
+
+## ADR-0055: Drive replays real recorded trips, and only ones worth showing
+
+**Status:** Accepted
+
+Drive mode is a chase-camera replay of one finished bus trip, with the HUD showing
+what MTS said, what our model said, and when the bus actually arrived. It exists to
+make the one metric (MAE against MTS) something a person can watch instead of read.
+
+**Decision.** Drive plays back the GPS pings the collector stored, snapped onto the
+trip's GTFS shape. Nothing is simulated. A trip is offered only if every stop's
+arrival was inferred from pings at most TIGHT_LABEL_SECONDS apart (the headline's
+label standard, ADR-0038), it ran between 07:00 and 18:59 San Diego time, and at
+least 70% of its stops have both an MTS and an LGBM prediction made 5 minutes out.
+
+**Why.** A replay of a trip whose arrival times were interpolated guesses would show
+the viewer a "what actually happened" we do not trust, which is exactly the number
+the whole project is built to be careful about. The 70% rule is about the demo
+rather than correctness: below it the HUD is mostly "no prediction".
+
+**The spread, found by looking at the picker.** The first version took the newest 30
+trips, so every entry was Dec 6, although the model was scored over seven days
+(Nov 30 to Dec 6) and all of them qualified. A viewer would reasonably conclude the
+model had one day of data. The list now takes a bounded pool per day (3x the limit,
+so one busy day cannot crowd out the rest), ranks trips within each day, and deals
+them round robin: every day's newest trip, then every day's second newest, until the
+limit. The result is shown newest first. The test seeds three trips on one day and
+one on another with a limit of 2, and asserts both days appear; the old query fails
+it.
+
+**Rejected.** A simulated bus on a made-up route (a game, not evidence). A live
+vehicle view (the Map tab already does that, and it cannot show a prediction against
+its outcome, because the outcome has not happened yet). Loosening the filter to
+fill the list (the "never buy a win" rule applies to demos as much as to MAE).
+
+**What breaks at scale.** The query groups every row of `arrivals` to find
+qualifying trips, which took about 15 seconds cold against a 30 second command
+timeout and about 1 second warm. It is fine for 14 days; at months it should read a
+precomputed per-trip summary, as the headline does (ADR-0054).
+
+**In an interview.** "Drive is not an animation, it is the evaluation made visible.
+It only shows trips where we trust the ground truth, and I noticed the first version
+quietly showed one day, which would have misrepresented how much the model had been
+tested, so I changed the selection to deal across days."
+
+
+## ADR-0056: The bus is a real 3D model in a MapLibre custom layer, built in code
+
+**Status:** Accepted
+
+Drive started with the vehicle drawn as a flat top-down sprite on the map. It looked
+like an icon sliding along a line, not a vehicle on a road, which is the whole
+effect the view is for.
+
+**Decision.** A Three.js scene rendered inside a MapLibre `custom` layer
+(`renderingMode: '3d'`). It shares the map's WebGL context and projection matrix,
+so the mesh sits correctly under the map's pitch, bearing and extruded buildings
+without a second canvas to keep in sync. The bus and the Blue Line trolley are built
+from boxes and cylinders in metres (a 12.2 m bus, two 13.5 m trolley cars with a
+bellows joint and a pantograph), in MTS's livery colours.
+
+**How it is placed.** Longitude and latitude go to Web Mercator in 0 to 1 units, a
+metre becomes `1 / (circumference * cos(lat))` of those, y is negated because
+Mercator y points south, and the model is turned by minus the heading (heading is
+clockwise from north). That arithmetic lives in `placement.ts`, free of Three.js and
+MapLibre, so it has unit tests; the mesh itself cannot, because jsdom has no WebGL,
+so it is checked by eye. Negating y flips triangle winding, so materials are
+double-sided instead of risking inside-out boxes.
+
+**An honest fudge.** The vehicle is drawn 2.4x larger than life (`VISUAL_SCALE`),
+because at the chase camera's zoom a true-size bus is about 30 px long. It is a
+camera choice and is named and commented as one, so nobody mistakes it for data.
+
+**Rejected.** A glTF model (an asset to host and license, and no better at this
+size). Raw WebGL (the same result with far more code). A separate Three.js canvas
+over the map (two cameras to keep in lockstep, and buildings could not occlude the
+bus). Keeping the sprite (it is still the fallback).
+
+**Costs.** `three` adds about 131 KB gzipped. It is loaded with a dynamic
+`import()`, so it is its own chunk and the main map does not pay for it. If the
+import fails, or the user prefers reduced motion, the 2D sprite stays.
+
+**What breaks at scale.** A custom layer repaints every frame. One vehicle is
+trivial; hundreds would need instancing.
+
+**In an interview.** "I put Three.js inside MapLibre's render loop instead of
+layering a second canvas on top. The trade is that I had to do the Mercator maths
+myself, so I isolated it into a pure function and tested it."
+
+
+## ADR-0057: Drive redraws the basemap from its tiles, with widths in metres
+
+**Status:** Accepted
+
+The first Drive map hid the basemap's layers and drew roads as rows of white dots.
+It read as a wireframe, where the reference (a car's instrument cluster) shows solid
+surfaces.
+
+**Decision.** `driveStyle.ts` hides every basemap layer and draws its own from the
+same vector tiles: dark ground, water and parks, rail, solid grey roads with lighter
+edges, dashed centre lines and solid edge lines on the big roads, and opaque
+buildings that are lighter when taller, lit from one side. Fog comes from
+`setSky`, and a CSS haze covers the far edge.
+
+**Widths are metres.** A pixel width makes a street the same thickness at every
+zoom. A metre width makes a 7 m street that grows as the camera drops, which is what
+makes the road look like a road. MapLibre scales by 2 per zoom level, so the width
+is an exponential base 2 interpolation of `metres * 512 * 2^zoom / (40075016 *
+cos(lat))`.
+
+**Why redraw rather than restyle.** The earlier approach edited the basemap's layers
+by matching their ids with a regex. That ties the look to how someone else named
+their layers; a style update could silently break it. Drawing from the tiles depends
+only on the tile schema (`transportation`, `building`, `water`, `park`).
+
+**Details that mattered.** All road edges are drawn first and all fills second.
+Drawing edge then fill per class lets a narrow street's edge cut across the wide
+road it joins; this way each junction is one clean surface. Rail is its own layer
+under the roads, so the trolley rides on track.
+
+**Known limits.** The metre conversion fixes the latitude at San Diego's, so widths
+would be off by cos(latitude) elsewhere. The tiles carry road class but not lane
+count, so lane lines are decided by class, not by how many lanes the road has.
+
+**In an interview.** "I stopped restyling someone else's layers and treated the tiles
+as data. Sizing in metres is the same idea: the road is 7 metres wide in the world,
+so it should be 7 metres wide on screen at every zoom."
+
+
+## ADR-0058: Crosswalks, stop lines and trees come from OpenStreetMap, as a static file
+
+**Status:** Accepted
+
+The basemap tiles have no crossing, stop line, signal or tree data. Without them the
+roads are bare asphalt. This is decoration for Drive; it does not touch prediction
+or evaluation.
+
+**Decision.** `ontime-street-furniture` asks the Overpass API once, along the shape
+of every route Drive can replay (26 routes, 70 m either side), and writes
+`web/public/data/street-furniture.geojson` (about 2.3 MB: roughly 4,300 crosswalks,
+4,900 stop lines, 2,000 signals and 3,500 trees). Drive loads it with a plain fetch.
+If the file is missing the map is unchanged, with no error.
+
+**Why a file, not a live call.** Overpass is a shared free service with rate limits
+and no guarantee. One browser or API call per replay would be rude and fragile. A
+fixed file makes serving independent of it. The data is ODbL and the map footer
+already credits OpenStreetMap.
+
+**Turning points into something drawable.** OSM stores a crossing or a stop sign as
+a point on a road with no direction. The loader asks for the road each point sits
+on and derives the geometry: a crossing becomes a bar across the road, sized by road
+class; a stop line becomes a bar across the right-hand lane, 9 m back from the
+junction along each approach (one approach only on a one-way road). A crosswalk is a
+line dashed along its length, so the dashes are the zebra stripes. The geometry
+functions are pure and tested without the network.
+
+**What went wrong, and the fix.** The first run lost its output: Python buffered
+stdout when piped, and a timeout killed it with nothing written. Overpass also
+returned a 502 mid-run, and one route (9 of 26) failed all its retries. The loader
+now retries on 5xx, prints and skips a route it cannot fetch instead of failing
+silently, and `--only N` fetches specific routes and merges them into the file, so a
+gap costs one request rather than twenty-six.
+
+**Not a model feature.** Signals and stop signs plausibly explain delay, and the
+file contains them, but this ADR makes no claim that they improve predictions. If
+they were ever used as features, they would need an ablation under ADR-0038: fit on
+the training window, judged on a held-out week, MAE by horizon reported against MTS
+whatever the result.
+
+**Limits.** OSM is only as complete as its mappers: tree coverage in particular is
+sparse. A route added after the file was built looks plain until the loader is
+rerun, which needs the API up to list the routes.
+
+**In an interview.** "The tiles did not have the data, so I fetched it once from
+OpenStreetMap and shipped it as a file, rather than depending on a public API at
+runtime. I was careful to say it is scenery. If I wanted it in the model, I would
+have to prove it with a held-out test, not assert it."

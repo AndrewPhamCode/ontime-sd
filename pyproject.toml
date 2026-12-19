@@ -26,7 +26,9 @@ ontime-infer-arrivals = "ontime_sd.arrival_store:main"
 ontime-evaluate = "ontime_sd.evaluate:main"
 ontime-headline-summary = "ontime_sd.headline_summary:main"
 ontime-model = "ontime_sd.model:main"
+ontime-weekly = "ontime_sd.weekly:main"
 ontime-api = "ontime_sd.api:main"
+ontime-street-furniture = "ontime_sd.street_furniture:main"
 
 [dependency-groups]
 dev = [
