@@ -72,6 +72,9 @@ psql: ## Open a psql shell on the compose database
 health: ## Hit the collector health endpoint
 	@curl -sS -i localhost:$${HEALTH_PORT:-8080}/healthz
 
+street-furniture: ## Fetch crosswalks, stop lines and trees from OSM for Drive (needs `make api`)
+	uv run ontime-street-furniture
+
 load-gtfs: ## Download and load the static GTFS schedule (skips if unchanged)
 	uv run ontime-load-gtfs
 
@@ -104,6 +107,9 @@ web-types: ## Regenerate frontend API types from the running API
 
 model: ## Fit and score our predictors (train Sep 28-30, test Oct 1-2)
 	uv run ontime-model --train-from 2026-09-28 --train-to 2026-09-30 --test-from 2026-10-01 --test-to 2026-10-02
+
+weekly: ## Score every complete, unscored week (train = 7 days before)
+	uv run ontime-weekly
 
 compare: ## HEAD TO HEAD: our predictors vs MTS
 	docker compose exec -T postgres psql -U ontime -d ontime_sd -f /dev/stdin < scripts/compare.sql
@@ -164,6 +170,6 @@ coverage: ## Show collection coverage and feed health from poll_log
 .PHONY: help install up down nuke migrate mock run test lint fmt psql health \
 	service-install service-uninstall service-status service-logs coverage \
 	load-gtfs load-gtfs-force schedule infer-arrivals arrivals evaluate baseline model compare \
-	api ui web-install web-check web-types \
+	street-furniture api ui web-install web-check web-types \
 	infra-init infra-plan infra-apply infra-destroy infra-output migrate-to-aws \
 	infra-allow-me ssh-aws
