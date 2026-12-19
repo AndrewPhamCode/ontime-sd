@@ -16,6 +16,8 @@ from datetime import date
 
 import asyncpg
 
+from ontime_sd.headline_summary import refresh_headline_summary
+
 log = logging.getLogger(__name__)
 
 HORIZONS_MINUTES = (1, 5, 10, 20)
@@ -148,7 +150,12 @@ async def evaluate_days(
     max_prediction_age_seconds: int = MAX_PREDICTION_AGE_SECONDS,
 ) -> int:
     async with pool.acquire() as conn:
-        return await evaluate_on_connection(conn, days, horizons, max_prediction_age_seconds)
+        written = await evaluate_on_connection(conn, days, horizons, max_prediction_age_seconds)
+    # The page reads a precomputed summary of this table, so every writer refreshes
+    # it for the days it touched. Skipping this leaves the page on stale numbers
+    # with nothing saying so. See ADR-0054.
+    await refresh_headline_summary(pool, days)
+    return written
 
 
 async def headline(

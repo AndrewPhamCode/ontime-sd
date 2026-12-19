@@ -27,6 +27,16 @@ export type ReplayTrip = Schemas['ReplayTrip'];
 export type ReplayStop = Schemas['ReplayStop'];
 export type ReplayPing = Schemas['ReplayPing'];
 
+export type TripPlan = Schemas['TripPlan'];
+export type TripOption = Schemas['TripOption'];
+
+/** A point a trip starts or ends at, with what to call it on screen. */
+export interface Place {
+  lat: number;
+  lon: number;
+  label: string;
+}
+
 export class ApiError extends Error {
   constructor(
     public readonly status: number,
@@ -112,4 +122,14 @@ export const api = {
     ),
   searchStops: (query_: string) =>
     get<StopSearchResult[]>(`/api/stops/search?q=${encodeURIComponent(query_)}`),
+  tripPlan: (from: Place, to: Place, arriveBy: string | null) =>
+    get<TripPlan>(
+      `/api/trip-plan?${query({
+        from_lat: from.lat,
+        from_lon: from.lon,
+        to_lat: to.lat,
+        to_lon: to.lon,
+        ...(arriveBy ? { arrive_by: arriveBy } : {}),
+      })}`,
+    ),
 };

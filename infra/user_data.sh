@@ -64,7 +64,7 @@ DATABASE_URL=postgresql://ontime:ontime@localhost:5433/ontime_sd
 # the first deploy because this line was missing.
 MTS_FEED_BASE_URL=https://realtime.sdmts.com/api/api/gtfs_realtime
 
-POLL_INTERVAL_SECONDS=30
+POLL_INTERVAL_SECONDS=15
 PREDICTION_CHANGE_THRESHOLD_SECONDS=30
 BACKOFF_BASE_SECONDS=1
 BACKOFF_MAX_SECONDS=300

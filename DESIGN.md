@@ -2186,6 +2186,258 @@ n=363, 3.20 and 2.40. The per route table is where someone looks to find where t
 model wins, so it is the last place that should be scored on a population the
 model never had to attempt.
 
+## ADR-0051: Stop lookups get their own indexes, built concurrently
+
+**Status:** Accepted
+
+Clicking a stop on the live map returned a 504. `/api/stops/{id}/upcoming`
+filters `predictions` on `stop_id`, and the only index on that table is the
+primary key, which leads with `start_date`. So every click read the whole
+table: 22.6M rows and 2.5 GB in 8.4s on the laptop, and longer than the gateway
+waits on the t4g.small, whose 2 GB of RAM cannot hold the table in cache. The
+popup's other query, recent history from `prediction_errors`, had the same
+shape at a smaller size (270 ms).
+
+This was a missing index, not an undersized host. The scan grows with every day
+collected, about 1M prediction rows a day, so a bigger instance would only have
+moved the date it broke.
+
+**Decision.** Two indexes, matching each query's filter and order:
+
+- `predictions (stop_id, arrival_time)`: one stop, arrivals after now. 8.4s to
+  8.6 ms on the laptop.
+- `prediction_errors (stop_id, horizon_minutes, arrived_at desc)`: the `limit
+  25` reads 25 index entries and stops. 270 ms to 3.9 ms.
+
+Both are built with `CREATE INDEX CONCURRENTLY`. A plain `CREATE INDEX` takes a
+lock that blocks inserts for the whole build, and on the cloud host that is
+minutes of the collector unable to write: a hole in realtime data that can never
+be backfilled.
+
+**The runner change.** Postgres refuses `CONCURRENTLY` inside a transaction, and
+ADR-0002's runner wraps every file in one. A file whose first line is
+`-- migrate: no-transaction` now runs outside a transaction, one statement at a
+time. It has to be split, because Postgres runs a multi statement query string
+as one implicit transaction, which `CONCURRENTLY` also refuses. The split is
+naive (drop comment lines, cut on semicolons), which is enough for index DDL and
+is documented as the limit.
+
+Giving up the transaction gives up atomicity, so the file must be safe to re-run.
+The trap is that a failed concurrent build leaves an `INVALID` index behind, and
+`create index if not exists` would then skip it forever, leaving an index that
+exists, costs writes, and is never used. Each index is therefore dropped
+concurrently before it is created, so a retry rebuilds instead of trusting what a
+failed run left. A test asserts both indexes are valid.
+
+**Cost.** One more index to maintain per prediction write, about 1M a day. On the
+laptop the indexes are 448 MB and 89 MB, against a 100 GB data volume on the
+host. The laptop built both in 37s while the collector kept writing.
+
+**The deploy was also lying.** The deploy workflow waited 5 minutes for the
+remote command and, when it ran out of attempts, fell through and passed. A slow
+migration would have shown as a green deploy while still running. It now waits
+up to 30 minutes and fails if the command has not succeeded.
+
+**Rejected.**
+
+- *Filter on recent `start_date` so the primary key narrows the scan.* Still
+  reads every prediction for the day, about 1M rows. Faster, not fixed.
+- *A latest prediction table maintained by the collector.* The fastest read, but
+  it adds a second write path to the one process that must never fail, to solve
+  what an index solves.
+- *A bigger instance.* Treats the symptom. See above.
+
+## ADR-0052: The cloud collector polls every 15 seconds
+
+**Status:** Accepted
+
+**Context.** For a while the laptop and the cloud host both collected, each
+polling every 30 seconds. Merging their GPS for Nov 30 to Dec 6 showed that 446k
+of the laptop's 1.95M positions (23%) were not on the cloud host. They were
+spread over 159 of 165 hours, so they were not outages. Of a 2,000 row sample,
+only 10 had a cloud ping for the same vehicle within 5 seconds, so they were not
+near-duplicates either. The two collectors polled at different moments and each
+caught vehicle reports the other missed. Separately, the cloud host's
+`poll_log` recorded no `skipped_unchanged` polls in a 24 hour window: the feed
+header changed on every 30 second poll. Together that says the feed refreshes
+faster than we were sampling it.
+
+**Decision.** `POLL_INTERVAL_SECONDS=15` on the cloud host. The laptop collector
+is retired, so the extra density comes from one writer polling more often rather
+than from two writers whose histories have to be merged.
+
+**Why it matters for the metric.** Phase 3 interpolates the moment a vehicle
+crossed each stop from the pings either side of it. Denser pings shrink that gap
+(`ping_gap_seconds`), which tightens the ground truth that every MAE number is
+measured against.
+
+**Costs.**
+
+- Twice the requests: 8 a minute across both feeds, about 11.5k a day. The MTS
+  developer terms set no numeric limit, only that MTS "reserves the right to
+  limit the rate". If `poll_log` shows `http_error` rising above its 30 second
+  baseline (about 3.7% of polls), back off to 20.
+- Up to twice the `vehicle_positions` rows. `predictions` is change-only with a
+  30 second threshold (ADR-0017), so it does not double.
+- The HTTP read timeout is derived from the interval (`interval * 0.8`), so it
+  drops from 20s to 12s. Slower responses will now count as failures and go
+  through backoff.
+
+**How it was applied.** Live, by editing `/opt/ontime-sd/.env` on the host and
+restarting the collector, on 2026-12-11. The change to `infra/user_data.sh` only
+keeps a rebuilt host consistent. `user_data_replace_on_change = true` means a
+`terraform apply` of this change replaces the instance. The data volume survives
+that, but collection stops for the minutes the new instance takes to boot, and
+that hole can never be backfilled. So this is not applied by itself; it rides
+along with the next change that needs a rebuild anyway.
+
+**Rejected.**
+
+- *Keep the laptop as a second collector and merge periodically.* The merge only
+  runs while the laptop is awake, and two writers produce two partial histories
+  (see the cutover ADR). One collector polling faster gets the same density.
+- *Poll every 5 or 10 seconds.* There is no evidence yet that the feed refreshes
+  that fast, and it multiplies requests against a limit MTS has not published.
+  Measure the share of unchanged polls at 15 seconds first.
+
+## ADR-0053: A direct ride trip planner, with the margin taken from the early tail
+
+**Status:** Accepted
+
+The map answered "when is the next bus at this stop". A rider's actual question
+is "I am here and need to be there: which stop do I walk to, and by when".
+`GET /api/trip-plan` answers it for a start point, a destination, and optionally
+a time to arrive by.
+
+**Scope: direct rides only.** One bus or trolley from a stop within walking
+distance of the start to one within walking distance of the destination. It is
+one SQL statement: two `stop_times` rows on the same trip, the destination's
+`stop_sequence` greater than the origin's. That one inequality is what rules out
+a bus going the other way. When no single ride connects the two ends the response
+says so in words, rather than returning an empty list that looks like a fault.
+
+**"Be at the stop by" is the departure estimate minus a margin.** The failure
+that strands a rider is the bus that comes early, so the margin comes from the
+early tail of the measured error, not its mean:
+
+- Against MTS's raw estimate, the route's p90 of signed error at the 10 minute
+  horizon. One bus in ten came at least that much before MTS said.
+- Against our corrected estimate, p90 minus mean. The correction already removed
+  the mean, so the spread above it is what remains.
+- Against the schedule, a fixed 2 minutes, reported as `margin_basis: default`
+  so it is never mistaken for a measurement. Also used when the route has fewer
+  than 30 scored arrivals.
+- Never below 60 s, because the walk estimate alone is less precise than that.
+
+The percentile is per route, not per stop and route like the bias. A mean settles
+in tens of observations and a 90th percentile needs far more, which most stop and
+route pairs do not have.
+
+**The departure estimate** is, in order: our corrected time (the same
+`choose_bias` fallback as `/upcoming`), then MTS's latest prediction, then the
+schedule. A prediction last observed over 30 minutes ago is ignored. Change only
+storage (ADR-0005) means a few minutes of silence is normal, but half an hour
+usually means the trip dropped out of the feed. In practice a trip that has not
+started yet has no prediction at all, because MTS only predicts running trips, so
+options further out are honestly labelled `scheduled`.
+
+**Walking** is straight line distance times 1.3, at 1.3 m/s. Up to 12 nearest stops
+at each end within `max_walk_m` (800 m default). Nearby stops are a bounding box
+in SQL with the exact distance in Python, so the circle cuts the box's corners.
+
+**Times past midnight.** Yesterday's service day is always searched as well,
+because a 12:30am bus may be yesterday's trip at 24:30:00. Times are service day
+midnight plus seconds, the same convention as the rest of the API.
+
+**Cost.** On the real feed, Gilman Drive to Old Town: the boarding side reads 469
+rows per stop through `stop_times_stop_idx`, the alighting side goes through the
+primary key, and the statement runs in 24 ms. The route bias and early tail
+aggregates over `prediction_errors` take about 0.6 s together and sit behind the
+existing 60 s cache; the bias one is shared with `/upcoming`.
+
+**Rejected:**
+
+- *Transfers (RAPTOR or similar).* Covers far more trips, but timing a connection
+  is a different problem, and a planner that is wrong about transfers strands
+  people. Direct rides first, measured, then transfers as their own change.
+- *An external geocoder for addresses.* Rate limits, usage terms, and one more
+  thing that can go down. The stop search and a tap on the map cover the need.
+- *An external walking router.* Same reasons, and the margin already absorbs the
+  error of a straight line estimate.
+- *PostGIS for the nearby stop search.* 4,269 stops do not justify an extension,
+  and the schema has to run on plain Postgres.
+- *A margin from the mean error.* The mean is the number that ignores exactly the
+  early buses that leave without you.
+
+## ADR-0054: The headline reads a precomputed summary, not prediction_errors
+
+**Problem.** `/api/headline` timed out in production. After the walk-forward runs,
+the scored window held 10.2M rows (MTS plus three predictors, about 14M including
+rows without all horizons). The matched population (ADR-0043) needs a per key
+source count, which the query did with two sorts of the whole window plus a third
+for the final grouping. Measured on the laptop: 34 s, spilling about 900 MB to
+temp files, reading about 3 GB. The API's serving timeout is 30 s and the 1.8 GB
+host is slower, so the page's main number could not load. A 60 s cache does not
+help a cold request.
+
+**Decision.** Store a histogram of `abs_error_seconds` per day, and answer the
+headline from that. `headline_summary` has one row per (day, source, horizon, time
+band, ping gap tier, key source count, error value) with the count and the sums of
+absolute and signed error. `refresh_headline_summary(day)` rebuilds one day.
+
+- *Histogram, not a mean and a p90.* Means combine across cells, medians and
+  percentiles do not. A histogram of an integer quantity combines by addition and
+  gives the exact percentile, using Postgres's own interpolation rule. A test
+  compares every filter and band against the live query on the same rows, and on
+  the real week the largest difference was 3e-13.
+- *The key's source count is stored, not the matched decision.* Whether a key is
+  matched depends on how many sources are present in the window, which is only
+  known at query time. Storing `key_sources` per key lets the query decide with
+  `key_sources = present`. This relies on `ping_gap_seconds` and `service_minute`
+  being identical across the sources of one key, which holds because every scored
+  row copies them from the same arrival.
+- *Gap tiers.* The label filter is stored as the smallest tier that admits the row
+  (60, 180, 600, 900, matching the web settings), and a query at filter F sums the
+  tiers up to F.
+- *Exactness is checked, not assumed.* The API uses the summary only if every day
+  in the window is listed in `headline_summary_days` with the same tiers and cap,
+  the filter is one of the tiers, and no percentile falls in the overflow bin (errors
+  above 1800 s). Otherwise it runs the live query, which is slow and correct.
+
+**Cost.** The real week is 540k summary rows (about 82k per day), 47 s to build for
+seven days, and a headline read of 0.3 s against 36 s. On the real data the summary
+and the live query agree to rounding for all 16 cells.
+
+**The invariant to keep.** Every writer of `prediction_errors` must refresh the days
+it touched. `evaluate_days`, `run_phase5` and `scripts/ship-model.sh` do. A new
+writer that does not will leave the page on stale numbers, because the summary does
+not notice. `make headline-summary FROM= TO=` rebuilds a range, and is needed once
+after migration 007 on any database that already holds scored rows.
+
+**Rejected:**
+
+- *Rewriting the query only.* Keeps the scan of about 3 GB per cold request, which
+  an EC2 host that cannot cache the table cannot do inside the timeout.
+- *Warming the cache in the background.* Moves the cost off the request but not off
+  the host, and the last heavy job on that host starved the collector (ADR-0049).
+- *A materialized view.* Refreshing one rebuilds the whole window, instead of a day
+  at a time next to the collector.
+- *Per hour histograms instead of per band.* Six times the rows to avoid repeating
+  five band boundaries in SQL. A test pins them to `TIME_BANDS` instead.
+- *A trigger on prediction_errors.* Adds cost to every insert, including the
+  millions the model writes, to save one call at the end of each job.
+
+**Addendum: staleness guard and the nightly schedule.** The summary is only served
+if it was built after the latest `model_runs` row, so shipping a model without
+rebuilding the summary degrades to the slow query instead of showing numbers that
+lack the new rows. The host runs `ontime-derive.timer` nightly at 11:45 UTC, which
+runs `ontime-infer-arrivals --days 2` then `ontime-evaluate --days 2` as one
+throttled unit (600 MB, no swap, lowest CPU and IO weight, nice 19; see ADR-0049).
+Evaluation refreshes the summary for the days it scores. The units live in
+`infra/systemd/` and the deploy workflow installs them over SSM, not
+`user_data.sh`, because changing that file and running `terraform apply` replaces
+the instance. A new instance therefore gets the timer on its first deploy. Training
+and shipping a model stay on the laptop.
 
 ## ADR-0055: Drive replays real recorded trips, and only ones worth showing
 

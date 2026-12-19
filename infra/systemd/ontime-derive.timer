@@ -1,0 +1,14 @@
+[Unit]
+Description=Run arrival inference and MTS scoring nightly
+
+[Timer]
+# 11:45 UTC is 03:45 PST (04:45 PDT), after the last night trips of the previous
+# service day have finished. --days 2 covers today and yesterday, and the host
+# clock is UTC, so "yesterday" is the service day that just ended.
+OnCalendar=*-*-* 11:45:00 UTC
+# If the host was down at the scheduled time, run once when it comes back.
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target
