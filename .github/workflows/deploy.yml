@@ -150,6 +150,11 @@ jobs:
               "chown -R ontime:ontime /opt/ontime-sd",
               "sudo -u ontime /home/ontime/.local/bin/uv sync --project /opt/ontime-sd",
               "sudo -u ontime /home/ontime/.local/bin/uv run --project /opt/ontime-sd ontime-migrate",
+              "install -m 0644 /opt/ontime-sd/infra/systemd/ontime-derive.service /opt/ontime-sd/infra/systemd/ontime-derive.timer /etc/systemd/system/",
+              "touch /var/log/ontime-sd/derive.log /var/log/ontime-sd/derive.err.log",
+              "chown ontime:ontime /var/log/ontime-sd/derive.log /var/log/ontime-sd/derive.err.log",
+              "systemctl daemon-reload",
+              "systemctl enable --now ontime-derive.timer",
               "systemctl restart ontime-api",
               "sleep 5",
               "systemctl is-active ontime-api"

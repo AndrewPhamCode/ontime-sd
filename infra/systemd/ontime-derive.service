@@ -1,0 +1,25 @@
+[Unit]
+Description=OnTime SD nightly arrival inference and MTS scoring
+After=docker.service ontime-collector.service
+
+# Throttled on purpose. This host has 1.8 GB and the collector must never stop:
+# an unbounded job here once starved it until SSH, HTTP and the SSM agent all
+# stopped answering (DESIGN.md ADR-0049). Memory is capped with no swap so the
+# job is killed before the box is; CPU and IO weights are the lowest, so the
+# collector and API win every contention. It is slower for it, and slow is fine
+# for a job that runs at 4 am.
+[Service]
+Type=oneshot
+User=ontime
+WorkingDirectory=/opt/ontime-sd
+Nice=19
+CPUWeight=10
+IOWeight=10
+MemoryMax=600M
+MemorySwapMax=0
+# Two lines run one after the other, and the second is skipped if the first fails:
+# scoring arrivals that were never inferred would score nothing and look like success.
+ExecStart=/home/ontime/.local/bin/uv run --project /opt/ontime-sd ontime-infer-arrivals --days 2
+ExecStart=/home/ontime/.local/bin/uv run --project /opt/ontime-sd ontime-evaluate --days 2
+StandardOutput=append:/var/log/ontime-sd/derive.log
+StandardError=append:/var/log/ontime-sd/derive.err.log
