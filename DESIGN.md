@@ -2368,3 +2368,73 @@ existing 60 s cache; the bias one is shared with `/upcoming`.
   and the schema has to run on plain Postgres.
 - *A margin from the mean error.* The mean is the number that ignores exactly the
   early buses that leave without you.
+
+## ADR-0054: The headline reads a precomputed summary, not prediction_errors
+
+**Problem.** `/api/headline` timed out in production. After the walk-forward runs,
+the scored window held 10.2M rows (MTS plus three predictors, about 14M including
+rows without all horizons). The matched population (ADR-0043) needs a per key
+source count, which the query did with two sorts of the whole window plus a third
+for the final grouping. Measured on the laptop: 34 s, spilling about 900 MB to
+temp files, reading about 3 GB. The API's serving timeout is 30 s and the 1.8 GB
+host is slower, so the page's main number could not load. A 60 s cache does not
+help a cold request.
+
+**Decision.** Store a histogram of `abs_error_seconds` per day, and answer the
+headline from that. `headline_summary` has one row per (day, source, horizon, time
+band, ping gap tier, key source count, error value) with the count and the sums of
+absolute and signed error. `refresh_headline_summary(day)` rebuilds one day.
+
+- *Histogram, not a mean and a p90.* Means combine across cells, medians and
+  percentiles do not. A histogram of an integer quantity combines by addition and
+  gives the exact percentile, using Postgres's own interpolation rule. A test
+  compares every filter and band against the live query on the same rows, and on
+  the real week the largest difference was 3e-13.
+- *The key's source count is stored, not the matched decision.* Whether a key is
+  matched depends on how many sources are present in the window, which is only
+  known at query time. Storing `key_sources` per key lets the query decide with
+  `key_sources = present`. This relies on `ping_gap_seconds` and `service_minute`
+  being identical across the sources of one key, which holds because every scored
+  row copies them from the same arrival.
+- *Gap tiers.* The label filter is stored as the smallest tier that admits the row
+  (60, 180, 600, 900, matching the web settings), and a query at filter F sums the
+  tiers up to F.
+- *Exactness is checked, not assumed.* The API uses the summary only if every day
+  in the window is listed in `headline_summary_days` with the same tiers and cap,
+  the filter is one of the tiers, and no percentile falls in the overflow bin (errors
+  above 1800 s). Otherwise it runs the live query, which is slow and correct.
+
+**Cost.** The real week is 540k summary rows (about 82k per day), 47 s to build for
+seven days, and a headline read of 0.3 s against 36 s. On the real data the summary
+and the live query agree to rounding for all 16 cells.
+
+**The invariant to keep.** Every writer of `prediction_errors` must refresh the days
+it touched. `evaluate_days`, `run_phase5` and `scripts/ship-model.sh` do. A new
+writer that does not will leave the page on stale numbers, because the summary does
+not notice. `make headline-summary FROM= TO=` rebuilds a range, and is needed once
+after migration 007 on any database that already holds scored rows.
+
+**Rejected:**
+
+- *Rewriting the query only.* Keeps the scan of about 3 GB per cold request, which
+  an EC2 host that cannot cache the table cannot do inside the timeout.
+- *Warming the cache in the background.* Moves the cost off the request but not off
+  the host, and the last heavy job on that host starved the collector (ADR-0049).
+- *A materialized view.* Refreshing one rebuilds the whole window, instead of a day
+  at a time next to the collector.
+- *Per hour histograms instead of per band.* Six times the rows to avoid repeating
+  five band boundaries in SQL. A test pins them to `TIME_BANDS` instead.
+- *A trigger on prediction_errors.* Adds cost to every insert, including the
+  millions the model writes, to save one call at the end of each job.
+
+**Addendum: staleness guard and the nightly schedule.** The summary is only served
+if it was built after the latest `model_runs` row, so shipping a model without
+rebuilding the summary degrades to the slow query instead of showing numbers that
+lack the new rows. The host runs `ontime-derive.timer` nightly at 11:45 UTC, which
+runs `ontime-infer-arrivals --days 2` then `ontime-evaluate --days 2` as one
+throttled unit (600 MB, no swap, lowest CPU and IO weight, nice 19; see ADR-0049).
+Evaluation refreshes the summary for the days it scores. The units live in
+`infra/systemd/` and the deploy workflow installs them over SSM, not
+`user_data.sh`, because changing that file and running `terraform apply` replaces
+the instance. A new instance therefore gets the timer on its first deploy. Training
+and shipping a model stay on the laptop.

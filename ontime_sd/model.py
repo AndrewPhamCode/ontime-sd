@@ -36,6 +36,7 @@ from ontime_sd.features import (
     load_training_contexts,
     segment_sum,
 )
+from ontime_sd.headline_summary import days_in, refresh_headline_summary
 from ontime_sd.network_state import load_route_conditions
 from ontime_sd.segments import SegmentMeans, fit_segment_stats, load_segment_means
 
@@ -398,6 +399,10 @@ async def run_phase5(
             json.dumps(summary),
             f"segment stats fit through {means.fit_through}",
         )
+
+    # The page reads a precomputed summary of prediction_errors, so refresh it for
+    # the days just scored. See ADR-0054.
+    await refresh_headline_summary(pool, days_in(test_from, test_to))
 
     written["train_rows"] = len(y_train)
     written["test_rows"] = len(test_contexts)

@@ -84,6 +84,9 @@ infer-arrivals: ## Reconstruct arrivals from GPS for yesterday and today
 evaluate: ## Score MTS predictions against inferred arrivals
 	uv run ontime-evaluate --days 2
 
+headline-summary: ## Rebuild the precomputed headline: make headline-summary FROM=2026-11-30 TO=2026-12-06
+	uv run ontime-headline-summary --from $(FROM) --to $(TO)
+
 api: ## Run the read-only API on :8000
 	$(call check_port,8000)
 	$(call check_db)
@@ -163,7 +166,7 @@ coverage: ## Show collection coverage and feed health from poll_log
 
 .PHONY: help install up down nuke migrate mock run test lint fmt psql health \
 	service-install service-uninstall service-status service-logs coverage \
-	load-gtfs load-gtfs-force schedule infer-arrivals arrivals evaluate baseline model compare \
+	load-gtfs load-gtfs-force schedule infer-arrivals arrivals evaluate headline-summary baseline model compare \
 	api ui web-install web-check web-types \
 	infra-init infra-plan infra-apply infra-destroy infra-output migrate-to-aws \
 	infra-allow-me ssh-aws

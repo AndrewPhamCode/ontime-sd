@@ -30,6 +30,7 @@ from ontime_sd import trip_plan as tp
 from ontime_sd.config import SERVICE_TZ, Settings
 from ontime_sd.db import create_pool
 from ontime_sd.evaluate import TIGHT_LABEL_SECONDS
+from ontime_sd.headline_summary import summarised_headline
 from ontime_sd.trip_stops import CURRENT_FEED_SQL
 
 log = logging.getLogger(__name__)
@@ -671,6 +672,33 @@ def create_app(settings: Settings | None = None, pool: asyncpg.Pool | None = Non
         async def produce() -> Headline:
             win = await resolve_window()
             band_sql, band_args = time_band_clause(time_band, 4)
+
+            # The precomputed path. It answers the common settings in milliseconds
+            # where the query below sorts the whole window, and returns None for
+            # anything it cannot answer exactly, so the fallback is always correct.
+            # See ADR-0054.
+            cells = await summarised_headline(
+                db(), win.test_from, win.test_to, max_ping_gap, time_band
+            )
+            if cells is not None:
+                return Headline(
+                    window=win,
+                    rows=[
+                        SourceHorizon(
+                            source=c.source,
+                            horizon_minutes=c.horizon_minutes,
+                            n=c.n,
+                            mae_seconds=c.mae_seconds,
+                            median_seconds=c.median_seconds,
+                            p90_seconds=c.p90_seconds,
+                            bias_seconds=c.bias_seconds,
+                        )
+                        for c in cells
+                    ],
+                    label_filter_seconds=max_ping_gap,
+                    time_band=time_band,
+                )
+
             # Matched population, for the reason ADR-0043 records: averaging each
             # source over its own rows is not a comparison. Our predictors only
             # score where an anchor existed, and the rows they decline are the
