@@ -239,6 +239,48 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/replay/trips": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Replay Trips
+         * @description Trips worth replaying: every stop observed within the label standard.
+         *
+         *     A trip qualifies only if all of its inferred arrivals have a ping gap at or
+         *     under TIGHT_LABEL_SECONDS, the same filter the headline uses. A replay of a
+         *     trip with interpolated guesses would show the viewer an arrival time we do
+         *     not trust.
+         */
+        get: operations["replay_trips_api_replay_trips_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/replay/trips/{start_date}/{trip_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Replay Trip */
+        get: operations["replay_trip_api_replay_trips__start_date___trip_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -343,6 +385,99 @@ export interface components {
             features: string[] | null;
             /** Notes */
             notes: string | null;
+        };
+        /**
+         * ReplayEta
+         * @description What was predicted for one stop at one horizon, and how wrong it was.
+         */
+        ReplayEta: {
+            /**
+             * Predicted Arrival
+             * Format: date-time
+             */
+            predicted_arrival: string;
+            /** Error Seconds */
+            error_seconds: number;
+        };
+        /** ReplayPing */
+        ReplayPing: {
+            /**
+             * Ts
+             * Format: date-time
+             */
+            ts: string;
+            /** Lat */
+            lat: number;
+            /** Lon */
+            lon: number;
+            /** Bearing */
+            bearing: number | null;
+            /** Speed */
+            speed: number | null;
+        };
+        /** ReplayStop */
+        ReplayStop: {
+            /** Stop Sequence */
+            stop_sequence: number;
+            /** Stop Id */
+            stop_id: string;
+            /** Stop Name */
+            stop_name: string | null;
+            /** Lat */
+            lat: number;
+            /** Lon */
+            lon: number;
+            /**
+             * Arrived At
+             * Format: date-time
+             */
+            arrived_at: string;
+            mts: components["schemas"]["ReplayEta"] | null;
+            lgbm: components["schemas"]["ReplayEta"] | null;
+        };
+        /** ReplayTrip */
+        ReplayTrip: {
+            summary: components["schemas"]["ReplayTripSummary"];
+            /** Shape */
+            shape: components["schemas"]["ShapePoint"][];
+            /** Stops */
+            stops: components["schemas"]["ReplayStop"][];
+            /** Pings */
+            pings: components["schemas"]["ReplayPing"][];
+            /** Eta Horizon Minutes */
+            eta_horizon_minutes: number;
+        };
+        /** ReplayTripSummary */
+        ReplayTripSummary: {
+            /**
+             * Start Date
+             * Format: date
+             */
+            start_date: string;
+            /** Trip Id */
+            trip_id: string;
+            /** Route Id */
+            route_id: string | null;
+            /** Route Short Name */
+            route_short_name: string | null;
+            /** Route Type */
+            route_type: number | null;
+            /** Headsign */
+            headsign: string | null;
+            /**
+             * Started At
+             * Format: date-time
+             */
+            started_at: string;
+            /**
+             * Ended At
+             * Format: date-time
+             */
+            ended_at: string;
+            /** Stops */
+            stops: number;
+            /** Pings */
+            pings: number;
         };
         /** RouteComparison */
         RouteComparison: {
@@ -966,6 +1101,70 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RouteShape"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    replay_trips_api_replay_trips_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                min_stops?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReplayTripSummary"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    replay_trip_api_replay_trips__start_date___trip_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                start_date: string;
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReplayTrip"];
                 };
             };
             /** @description Validation Error */
