@@ -416,6 +416,19 @@ until they are rebuilt. Rebuild the test window once, on the host:
 
 `ship-model.sh` and the weekly job rebuild these days themselves.
 
+### The map data is empty or stale on the live site
+
+The stop list, data quality, recorded trips and the per stop bias are held for 30
+minutes and refreshed in the background (ADR-0064). The last values are in
+`api_cache`, so a restart starts with them. Right after a deploy that adds a new view,
+the first compute runs inline and can take a few minutes. To see what is held and how
+old it is:
+
+    select key, computed_at, now() - computed_at as age from api_cache order by key;
+
+To force a refresh, delete the row (`delete from api_cache where key like '%:stops:%'`)
+and the next request recomputes it.
+
 ### Tearing it down
 
     make infra-destroy

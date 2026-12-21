@@ -37,6 +37,7 @@ from ontime_sd.headline_summary import (
     summarised_headline,
     summarised_routes,
 )
+from ontime_sd.heavy_cache import Codec, HeavyCache
 from ontime_sd.trip_stops import CURRENT_FEED_SQL
 
 log = logging.getLogger(__name__)
@@ -50,6 +51,46 @@ CACHE_TTL_SECONDS = 60.0
 # the settings panel offers. Mirrors HORIZON_CHOICES in web/src/settings/settings.ts.
 WARM_HORIZONS: tuple[int, ...] = (1, 5, 10, 20)
 WARM_TIMEOUT_SECONDS = 5.0
+
+# How long a slow aggregate is served before a background refresh. They change when the
+# nightly pipeline runs, so half an hour is far inside how often they can differ.
+HEAVY_TTL_SECONDS = 1800.0
+# How often the warmer looks at them. Cheap: a refresh starts only for a stale one.
+HEAVY_CHECK_SECONDS = 300.0
+
+# What the page opens with: the stop list at the size the map asks for, and the replay
+# list at the endpoint's own defaults. Mirror the UI call in web/src/api/client.ts.
+STOPS_DEFAULT_LIMIT = 1500
+REPLAY_DEFAULT_LIMIT = 30
+REPLAY_DEFAULT_MIN_STOPS = 10
+
+
+def _model_list_codec(model: type[BaseModel]) -> Codec:
+    return Codec(
+        encode=lambda items: [m.model_dump(mode="json") for m in items],
+        decode=lambda raw: [model(**d) for d in raw],
+    )
+
+
+def _model_codec(model: type[BaseModel]) -> Codec:
+    return Codec(encode=lambda m: m.model_dump(mode="json"), decode=lambda raw: model(**raw))
+
+
+# JSON has no tuple keys, so the bias tables travel as lists of rows.
+_BIAS_CODEC = Codec(
+    encode=lambda b: {
+        "stop_route": [[s, r, n, v] for (s, r), (n, v) in b["stop_route"].items()],
+        "route": [[r, n, v] for r, (n, v) in b["route"].items()],
+    },
+    decode=lambda raw: {
+        "stop_route": {(s, r): (n, v) for s, r, n, v in raw["stop_route"]},
+        "route": {r: (n, v) for r, n, v in raw["route"]},
+    },
+)
+_EARLY_TAIL_CODEC = Codec(
+    encode=lambda t: {r: list(v) for r, v in t.items()},
+    decode=lambda raw: {r: tuple(v) for r, v in raw.items()},
+)
 
 
 def _qs(params: dict[str, Any]) -> str:
@@ -608,22 +649,37 @@ TRIP_CANDIDATES = 40
 # --- app ---------------------------------------------------------------------
 
 
-def create_app(settings: Settings | None = None, pool: asyncpg.Pool | None = None) -> FastAPI:
-    """Build the app. An existing pool can be injected, which tests use."""
+def create_app(
+    settings: Settings | None = None,
+    pool: asyncpg.Pool | None = None,
+    persist_cache: bool | None = None,
+) -> FastAPI:
+    """Build the app. An existing pool can be injected, which tests use.
+
+    `persist_cache` stores the slow views in `api_cache` so a restart starts warm. It
+    defaults to on when the app owns its pool (production) and off when a pool is
+    injected, so one test's stored answers cannot reach the next.
+    """
     resolved = settings or Settings.from_env()
     state: dict[str, Any] = {"pool": pool, "cache": _TtlCache()}
+    persist = (pool is None) if persist_cache is None else persist_cache
+    heavy = HeavyCache(lambda: state["pool"], ttl=HEAVY_TTL_SECONDS, persist=persist)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         owns_pool = state["pool"] is None
         if owns_pool:
             state["pool"] = await create_pool(resolved)
-        warmer = asyncio.create_task(_keep_warm())
+        warmers = [
+            asyncio.create_task(_keep_warm()),
+            asyncio.create_task(_keep_heavy_warm()),
+        ]
         try:
             yield
         finally:
-            warmer.cancel()
-            await asyncio.gather(warmer, return_exceptions=True)
+            for warmer in warmers:
+                warmer.cancel()
+            await asyncio.gather(*warmers, return_exceptions=True)
             if owns_pool and state["pool"] is not None:
                 await state["pool"].close()
 
@@ -654,6 +710,52 @@ def create_app(settings: Settings | None = None, pool: asyncpg.Pool | None = Non
                     log.warning("cache warm failed", extra={"url": url})
         return warmed
 
+    async def warm_heavy() -> int:
+        """Touch every slow view the page opens with, so each is held and fresh.
+
+        A view with a value is returned at once, and a stale one starts its background
+        refresh, so this is cheap when nothing is due. A view with no value anywhere
+        is computed here, one at a time, which is the only time the scan runs inline.
+        In the order a page open needs them: the map first.
+        """
+        views = [
+            (f"stops:{STOPS_DEFAULT_LIMIT}", _load_stops_default, _model_list_codec(Stop)),
+            (
+                f"bias:{BIAS_HORIZON_MINUTES}:{TIGHT_LABEL_SECONDS}",
+                lambda: _load_bias(BIAS_HORIZON_MINUTES, TIGHT_LABEL_SECONDS),
+                _BIAS_CODEC,
+            ),
+            (
+                f"early_tail:{BIAS_HORIZON_MINUTES}:{TIGHT_LABEL_SECONDS}",
+                lambda: _load_early_tail(BIAS_HORIZON_MINUTES, TIGHT_LABEL_SECONDS),
+                _EARLY_TAIL_CODEC,
+            ),
+            ("quality", _load_quality, _model_codec(DataQuality)),
+            (
+                f"replay:{REPLAY_DEFAULT_LIMIT}:{REPLAY_DEFAULT_MIN_STOPS}",
+                lambda: _load_replay(REPLAY_DEFAULT_LIMIT, REPLAY_DEFAULT_MIN_STOPS),
+                _model_list_codec(ReplayTripSummary),
+            ),
+        ]
+        warmed = 0
+        for key, produce, codec in views:
+            try:
+                await heavy.get(key, produce, codec)
+                warmed += 1
+            except Exception:
+                log.exception("heavy warm failed", extra={"key": key})
+        return warmed
+
+    async def _keep_heavy_warm() -> None:
+        while True:
+            try:
+                await warm_heavy()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("heavy warm loop error")
+            await asyncio.sleep(HEAVY_CHECK_SECONDS)
+
     async def _keep_warm() -> None:
         # Refresh a little before the entries expire, so a visitor never lands on a
         # cold one. Cheap by construction: see warm_once.
@@ -683,6 +785,8 @@ def create_app(settings: Settings | None = None, pool: asyncpg.Pool | None = Non
 
     cache: _TtlCache = state["cache"]
     app.state.warm_once = warm_once
+    app.state.warm_heavy = warm_heavy
+    app.state.heavy = heavy
 
     async def _load_bias(horizon: int, max_ping_gap: int) -> dict[str, dict]:
         """Measured bias per stop-and-route and per route, in seconds.
@@ -742,6 +846,144 @@ def create_app(settings: Settings | None = None, pool: asyncpg.Pool | None = Non
             max_ping_gap,
         )
         return {row["route_id"]: (row["n"], row["mean"], row["p90"]) for row in rows}
+
+    async def _load_stops(limit: int) -> list[Stop]:
+        rows = await db().fetch(
+            """
+            select a.stop_id,
+                   max(s.stop_name)      as stop_name,
+                   max(s.stop_lat)::float8 as lat,
+                   max(s.stop_lon)::float8 as lon,
+                   count(*)              as arrivals
+            from arrivals a
+            join stops s
+              on s.feed_version = a.feed_version and s.stop_id = a.stop_id
+            where s.stop_lat is not null and s.stop_lon is not null
+            group by a.stop_id
+            order by count(*) desc
+            limit $1
+            """,
+            limit,
+        )
+        return [Stop(**dict(row)) for row in rows]
+
+    async def _load_quality() -> DataQuality:
+        coverage = await db().fetch(
+            """
+            with s as (
+              select started_at::date as day, started_at,
+                     extract(epoch from started_at
+                             - lag(started_at) over (order by started_at)) as gap
+              from poll_log
+              where status in ('ok', 'skipped_unchanged')
+                and feed = 'vehicle_positions')
+            select day,
+                   count(*)                                           as successful_polls,
+                   (coalesce(sum(gap) filter (where gap > 120), 0) / 3600.0)::float8
+                                                                      as hours_lost,
+                   (100.0 * (1 - coalesce(sum(gap) filter (where gap > 120), 0)
+                    / nullif(extract(epoch from max(started_at) - min(started_at)), 0)))::float8
+                                                                      as coverage_pct
+            from s group by day order by day
+            """
+        )
+        bands = await db().fetch(
+            """
+            select case
+                     when ping_gap_seconds is null then 'unknown'
+                     when ping_gap_seconds <= 60 then 'tight (<=60s)'
+                     when ping_gap_seconds <= 180 then 'ok (<=3min)'
+                     when ping_gap_seconds <= 600 then 'loose (<=10min)'
+                     else 'poor (>10min)'
+                   end as band,
+                   count(*) as n,
+                   (100.0 * count(*) / sum(count(*)) over ())::float8 as pct
+            from arrivals group by 1 order by 2 desc
+            """
+        )
+        total = sum(row["n"] for row in bands)
+        return DataQuality(
+            coverage=[CoverageDay(**dict(row)) for row in coverage],
+            label_bands=[LabelBand(**dict(row)) for row in bands],
+            arrivals_total=total or 0,
+            caveats=[],
+        )
+
+    async def _load_replay(limit: int, min_stops: int) -> list[ReplayTripSummary]:
+        rows = await db().fetch(
+            """
+            with good as (
+                select a.start_date, a.trip_id, a.feed_version,
+                       count(*) as stops,
+                       min(a.arrived_at) as started_at,
+                       max(a.arrived_at) as ended_at,
+                       min(a.vehicle_id) as vehicle_id
+                from arrivals a
+                group by a.start_date, a.trip_id, a.feed_version
+                having count(*) >= $2
+                   and max(a.ping_gap_seconds) <= $3
+                   and bool_and(a.ping_gap_seconds is not null)
+                   and extract(hour from min(a.arrived_at) at time zone $4)
+                       between 7 and 18
+            ), ranked as (
+                -- A bounded pool per day, so one busy day cannot crowd out the rest.
+                select *, row_number() over (
+                    partition by start_date order by ended_at desc
+                ) as day_rank
+                from good
+            ), pool as (
+                select * from ranked where day_rank <= $1 * 3
+            )
+            select g.start_date, g.trip_id, t.route_id, r.route_short_name,
+                   r.route_type, t.trip_headsign as headsign,
+                   g.started_at, g.ended_at, g.stops,
+                   (select count(*) from vehicle_positions v
+                     where v.trip_id = g.trip_id and v.start_date = g.start_date
+                       and v.lat is not null) as pings
+            from pool g
+            join lateral (
+                select count(*) as covered
+                from arrivals a2
+                where a2.start_date = g.start_date and a2.trip_id = g.trip_id
+                  and exists (
+                      select 1 from prediction_errors m
+                      where m.start_date = a2.start_date and m.trip_id = a2.trip_id
+                        and m.stop_sequence = a2.stop_sequence
+                        and m.horizon_minutes = 5 and m.source = 'mts')
+                  and exists (
+                      select 1 from prediction_errors l
+                      where l.start_date = a2.start_date and l.trip_id = a2.trip_id
+                        and l.stop_sequence = a2.stop_sequence
+                        and l.horizon_minutes = 5 and l.source = 'lgbm')
+            ) cov on cov.covered >= 0.7 * g.stops
+            join trips t on t.feed_version = g.feed_version and t.trip_id = g.trip_id
+            left join routes r on r.feed_version = g.feed_version
+                              and r.route_id = t.route_id
+            order by g.ended_at desc
+            """,
+            limit,
+            min_stops,
+            TIGHT_LABEL_SECONDS,
+            SERVICE_TZ.key,
+        )
+        # Dense pings make a smooth replay; sparse ones would teleport.
+        dense = [row for row in rows if row["pings"] >= row["stops"]]
+        # Round robin over days: everyone's newest trip, then everyone's second.
+        # `rows` is newest first, so counting as we go gives each trip its rank
+        # within its own day, among the trips that qualified.
+        seen: dict[date, int] = {}
+        ranked: list[tuple[int, Any]] = []
+        for row in dense:
+            seen[row["start_date"]] = seen.get(row["start_date"], 0) + 1
+            ranked.append((seen[row["start_date"]], row))
+        ranked.sort(key=lambda pair: (pair[0], -pair[1]["ended_at"].timestamp()))
+        chosen = sorted(
+            (row for _, row in ranked[:limit]), key=lambda r: r["ended_at"], reverse=True
+        )
+        return [ReplayTripSummary(**dict(row)) for row in chosen]
+
+    async def _load_stops_default() -> list[Stop]:
+        return await _load_stops(STOPS_DEFAULT_LIMIT)
 
     async def resolve_window() -> Window:
         """The window every comparison uses.
@@ -1063,47 +1305,11 @@ def create_app(settings: Settings | None = None, pool: asyncpg.Pool | None = Non
             description="The label quality filter the caller is applying elsewhere",
         ),
     ) -> DataQuality:
-        async def produce() -> DataQuality:
-            coverage = await db().fetch(
-                """
-                with s as (
-                  select started_at::date as day, started_at,
-                         extract(epoch from started_at
-                                 - lag(started_at) over (order by started_at)) as gap
-                  from poll_log
-                  where status in ('ok', 'skipped_unchanged')
-                    and feed = 'vehicle_positions')
-                select day,
-                       count(*)                                           as successful_polls,
-                       (coalesce(sum(gap) filter (where gap > 120), 0) / 3600.0)::float8
-                                                                          as hours_lost,
-                       (100.0 * (1 - coalesce(sum(gap) filter (where gap > 120), 0)
-                        / nullif(extract(epoch from max(started_at) - min(started_at)), 0)))::float8
-                                                                          as coverage_pct
-                from s group by day order by day
-                """
-            )
-            bands = await db().fetch(
-                """
-                select case
-                         when ping_gap_seconds is null then 'unknown'
-                         when ping_gap_seconds <= 60 then 'tight (<=60s)'
-                         when ping_gap_seconds <= 180 then 'ok (<=3min)'
-                         when ping_gap_seconds <= 600 then 'loose (<=10min)'
-                         else 'poor (>10min)'
-                       end as band,
-                       count(*) as n,
-                       (100.0 * count(*) / sum(count(*)) over ())::float8 as pct
-                from arrivals group by 1 order by 2 desc
-                """
-            )
-            total = await db().fetchval("select count(*) from arrivals")
-
-            return DataQuality(
-                coverage=[CoverageDay(**dict(row)) for row in coverage],
-                label_bands=[LabelBand(**dict(row)) for row in bands],
-                arrivals_total=total or 0,
-                caveats=[
+        # The scans are the same for every filter, so only the wording depends on it.
+        data = await heavy.get("quality", _load_quality, _model_codec(DataQuality))
+        return data.model_copy(
+            update={
+                "caveats": [
                     "Collection runs on a laptop, so sleep produces gaps. "
                     "Coverage per day is shown rather than assumed.",
                     "Arrival times are inferred from GPS by interpolation, so a wide "
@@ -1113,10 +1319,9 @@ def create_app(settings: Settings | None = None, pool: asyncpg.Pool | None = Non
                     "The model is at parity with MTS, not ahead. Differences of a few "
                     "percent on this much data are inside the noise.",
                     "No weekend data yet: collection began on a Monday.",
-                ],
-            )
-
-        return await cache.get(f"quality:{max_ping_gap}", produce)
+                ]
+            }
+        )
 
     @app.get("/api/model-run", response_model=ModelRun | None)
     async def model_run() -> ModelRun | None:
@@ -1148,27 +1353,9 @@ def create_app(settings: Settings | None = None, pool: asyncpg.Pool | None = Non
     async def stops(
         limit: int = Query(2000, le=5000, description="Maximum stops returned"),
     ) -> list[Stop]:
-        async def produce() -> list[Stop]:
-            rows = await db().fetch(
-                """
-                select a.stop_id,
-                       max(s.stop_name)      as stop_name,
-                       max(s.stop_lat)::float8 as lat,
-                       max(s.stop_lon)::float8 as lon,
-                       count(*)              as arrivals
-                from arrivals a
-                join stops s
-                  on s.feed_version = a.feed_version and s.stop_id = a.stop_id
-                where s.stop_lat is not null and s.stop_lon is not null
-                group by a.stop_id
-                order by count(*) desc
-                limit $1
-                """,
-                limit,
-            )
-            return [Stop(**dict(row)) for row in rows]
-
-        return await cache.get(f"stops:{limit}", produce)
+        return await heavy.get(
+            f"stops:{limit}", lambda: _load_stops(limit), _model_list_codec(Stop)
+        )
 
     # Declared before /api/stops/{stop_id}: FastAPI matches routes in order, so a
     # literal segment placed after the parameterised one is never reached and
@@ -1286,9 +1473,10 @@ def create_app(settings: Settings | None = None, pool: asyncpg.Pool | None = Non
         It is a statistical correction, not live model inference, and the response
         carries the basis and sample size so the client can say which.
         """
-        bias = await cache.get(
+        bias = await heavy.get(
             f"bias:{horizon}:{TIGHT_LABEL_SECONDS}",
             lambda: _load_bias(horizon, TIGHT_LABEL_SECONDS),
+            _BIAS_CODEC,
         )
         stop_bias: dict[tuple[str, str], tuple[int, float]] = bias["stop_route"]
         route_bias: dict[str, tuple[int, float]] = bias["route"]
@@ -1473,13 +1661,15 @@ def create_app(settings: Settings | None = None, pool: asyncpg.Pool | None = Non
             if r["observed_at"] >= now - tp.LIVE_PREDICTION_MAX_AGE
         }
 
-        bias = await cache.get(
+        bias = await heavy.get(
             f"bias:{BIAS_HORIZON_MINUTES}:{TIGHT_LABEL_SECONDS}",
             lambda: _load_bias(BIAS_HORIZON_MINUTES, TIGHT_LABEL_SECONDS),
+            _BIAS_CODEC,
         )
-        tails = await cache.get(
+        tails = await heavy.get(
             f"early_tail:{BIAS_HORIZON_MINUTES}:{TIGHT_LABEL_SECONDS}",
             lambda: _load_early_tail(BIAS_HORIZON_MINUTES, TIGHT_LABEL_SECONDS),
+            _EARLY_TAIL_CODEC,
         )
 
         def estimate(route_id: str | None, stop_id: str, mts: datetime | None, scheduled):
@@ -1650,77 +1840,11 @@ def create_app(settings: Settings | None = None, pool: asyncpg.Pool | None = Non
         week, so each day contributes in turn (its newest trip, then its second
         newest) until the limit, and the result is shown newest first.
         """
-        rows = await db().fetch(
-            """
-            with good as (
-                select a.start_date, a.trip_id, a.feed_version,
-                       count(*) as stops,
-                       min(a.arrived_at) as started_at,
-                       max(a.arrived_at) as ended_at,
-                       min(a.vehicle_id) as vehicle_id
-                from arrivals a
-                group by a.start_date, a.trip_id, a.feed_version
-                having count(*) >= $2
-                   and max(a.ping_gap_seconds) <= $3
-                   and bool_and(a.ping_gap_seconds is not null)
-                   and extract(hour from min(a.arrived_at) at time zone $4)
-                       between 7 and 18
-            ), ranked as (
-                -- A bounded pool per day, so one busy day cannot crowd out the rest.
-                select *, row_number() over (
-                    partition by start_date order by ended_at desc
-                ) as day_rank
-                from good
-            ), pool as (
-                select * from ranked where day_rank <= $1 * 3
-            )
-            select g.start_date, g.trip_id, t.route_id, r.route_short_name,
-                   r.route_type, t.trip_headsign as headsign,
-                   g.started_at, g.ended_at, g.stops,
-                   (select count(*) from vehicle_positions v
-                     where v.trip_id = g.trip_id and v.start_date = g.start_date
-                       and v.lat is not null) as pings
-            from pool g
-            join lateral (
-                select count(*) as covered
-                from arrivals a2
-                where a2.start_date = g.start_date and a2.trip_id = g.trip_id
-                  and exists (
-                      select 1 from prediction_errors m
-                      where m.start_date = a2.start_date and m.trip_id = a2.trip_id
-                        and m.stop_sequence = a2.stop_sequence
-                        and m.horizon_minutes = 5 and m.source = 'mts')
-                  and exists (
-                      select 1 from prediction_errors l
-                      where l.start_date = a2.start_date and l.trip_id = a2.trip_id
-                        and l.stop_sequence = a2.stop_sequence
-                        and l.horizon_minutes = 5 and l.source = 'lgbm')
-            ) cov on cov.covered >= 0.7 * g.stops
-            join trips t on t.feed_version = g.feed_version and t.trip_id = g.trip_id
-            left join routes r on r.feed_version = g.feed_version
-                              and r.route_id = t.route_id
-            order by g.ended_at desc
-            """,
-            limit,
-            min_stops,
-            TIGHT_LABEL_SECONDS,
-            SERVICE_TZ.key,
+        return await heavy.get(
+            f"replay:{limit}:{min_stops}",
+            lambda: _load_replay(limit, min_stops),
+            _model_list_codec(ReplayTripSummary),
         )
-        # Dense pings make a smooth replay; sparse ones would teleport.
-        dense = [row for row in rows if row["pings"] >= row["stops"]]
-        # Round robin over days: everyone's newest trip, then everyone's second.
-        # `rows` is newest first, so counting as we go gives each trip its rank
-        # within its own day, among the trips that qualified.
-        seen: dict[date, int] = {}
-        ranked: list[tuple[int, Any]] = []
-        for row in dense:
-            seen[row["start_date"]] = seen.get(row["start_date"], 0) + 1
-            ranked.append((seen[row["start_date"]], row))
-        ranked.sort(key=lambda pair: (pair[0], -pair[1]["ended_at"].timestamp()))
-        chosen = sorted(
-            (row for _, row in ranked[:limit]), key=lambda r: r["ended_at"], reverse=True
-        )
-        return [ReplayTripSummary(**dict(row)) for row in chosen]
 
     @app.get("/api/replay/trips/{start_date}/{trip_id}", response_model=ReplayTrip)
     async def replay_trip(start_date: date, trip_id: str) -> ReplayTrip:
