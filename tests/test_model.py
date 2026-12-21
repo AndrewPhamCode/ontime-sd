@@ -414,3 +414,89 @@ def test_elapsed_time_since_the_anchor_is_not_a_feature() -> None:
     """
     assert "seconds_since_anchor" not in FEATURE_NAMES
     assert not any("elapsed" in name for name in FEATURE_NAMES)
+
+
+# --- terminal hold (ADR-0059) ------------------------------------------------
+
+
+def _first_stop_context(arrived: datetime, first: bool = True) -> Context:
+    ctx = _context(anchor_sequence=1, anchor_arrived_at=arrived)
+    return replace(ctx, anchor_is_first_stop=first)
+
+
+def test_early_arrival_at_the_first_stop_is_held_to_its_scheduled_time() -> None:
+    """Route 235: 39 minutes early at the terminal is layover, not a fast bus."""
+    ctx = _first_stop_context(NOON - timedelta(minutes=39))
+    assert ctx.anchor_hold_seconds == pytest.approx(39 * 60)
+    assert ctx.effective_anchor_at == NOON
+
+
+def test_a_late_arrival_at_the_first_stop_is_not_held() -> None:
+    ctx = _first_stop_context(NOON + timedelta(minutes=3))
+    assert ctx.anchor_hold_seconds == 0.0
+    assert ctx.effective_anchor_at == ctx.anchor_arrived_at
+
+
+def test_an_early_arrival_mid_trip_is_not_held() -> None:
+    """Only a first stop forces a wait. Elsewhere a bus may genuinely run early."""
+    ctx = _first_stop_context(NOON - timedelta(minutes=2), first=False)
+    assert ctx.anchor_hold_seconds == 0.0
+
+
+def test_the_label_excludes_the_layover() -> None:
+    ctx = replace(
+        _first_stop_context(NOON - timedelta(minutes=39)),
+        actual_arrived_at=NOON + timedelta(minutes=9),
+    )
+    assert ctx.label_seconds == pytest.approx(9 * 60)
+
+
+def test_the_prediction_is_not_pinned_to_the_cutoff_by_a_layover() -> None:
+    ctx = _first_stop_context(NOON - timedelta(minutes=39))
+    assert _clamp_to_cutoff(ctx, 9 * 60) == NOON + timedelta(minutes=9)
+
+
+def test_persist_delay_baseline_is_unchanged_by_the_hold() -> None:
+    """The baselines keep their published definition, so before/after stays honest."""
+    ctx = _first_stop_context(NOON - timedelta(minutes=39))
+    assert ctx.anchor_delay_seconds == pytest.approx(-39 * 60)
+    assert predict_persist_delay(ctx) == NOON + timedelta(seconds=300) - timedelta(minutes=39)
+
+
+# --- expanding window sampling (ADR-0061) ------------------------------------
+
+from ontime_sd.features import HASH_SCALE, keep_thresholds  # noqa: E402
+
+
+def _days(n: int, rows: int = 1_000_000) -> dict[date, int]:
+    return {date(2026, 11, 1) + timedelta(days=i): rows for i in range(n)}
+
+
+def test_everything_is_kept_when_it_fits_the_budget() -> None:
+    counts = _days(5)
+    out = keep_thresholds(counts, max(counts), 28.0, budget_rows=10_000_000)
+    assert set(out.values()) == {HASH_SCALE}
+
+
+def test_expected_rows_match_the_budget() -> None:
+    counts = _days(60)
+    out = keep_thresholds(counts, max(counts), 28.0, budget_rows=10_000_000)
+    expected = sum(counts[d] * out[d] / HASH_SCALE for d in counts)
+    assert expected == pytest.approx(10_000_000, rel=0.01)
+
+
+def test_older_days_are_kept_less_and_by_the_half_life() -> None:
+    counts = _days(60)
+    last = max(counts)
+    out = keep_thresholds(counts, last, 28.0, budget_rows=10_000_000)
+    assert out[last] >= out[last - timedelta(days=28)] >= out[last - timedelta(days=56)]
+    # Below the cap, a day 28 days back is kept at half the rate of the last day.
+    ratio = out[last - timedelta(days=28)] / out[last]
+    assert ratio == pytest.approx(0.5, rel=0.02)
+
+
+def test_thresholds_depend_only_on_counts_and_dates() -> None:
+    counts = _days(60)
+    a = keep_thresholds(counts, max(counts), 28.0, 10_000_000)
+    b = keep_thresholds(dict(counts), max(counts), 28.0, 10_000_000)
+    assert a == b

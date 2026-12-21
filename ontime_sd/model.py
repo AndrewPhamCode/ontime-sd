@@ -87,7 +87,7 @@ def _clamp_to_cutoff(context: Context, remaining_seconds: float) -> datetime:
     Uses only the cutoff, which is known at prediction time, so it buys nothing
     the deployed system would not also have.
     """
-    arrival = context.anchor_arrived_at + timedelta(seconds=max(remaining_seconds, 0.0))
+    arrival = context.effective_anchor_at + timedelta(seconds=max(remaining_seconds, 0.0))
     if not CLAMP_TO_CUTOFF:
         return arrival
     cutoff = context.prediction_instant
@@ -169,21 +169,48 @@ def predict_segment_mean(
 
 
 async def load_trip_stops(
-    conn: asyncpg.Connection, first_day: date, last_day: date
+    conn: asyncpg.Connection,
+    first_day: date,
+    last_day: date,
+    only: set[tuple[date, str]] | None = None,
 ) -> dict[tuple[date, str], list[tuple[int, str]]]:
-    """Every observed trip's stop list, for walking segments between two stops."""
-    rows = await conn.fetch(
-        """
-        select distinct a.start_date, a.trip_id, s.stop_sequence, s.stop_id
-        from arrivals a
-        join stop_times s
-          on s.feed_version = a.feed_version and s.trip_id = a.trip_id
-        where a.start_date between $1 and $2
-        order by a.start_date, a.trip_id, s.stop_sequence
-        """,
-        first_day,
-        last_day,
-    )
+    """Every observed trip's stop list, for walking segments between two stops.
+
+    `only` limits it to the given (day, trip) pairs. With the expanding window the
+    training rows are capped but the history is not, so loading every trip of every
+    day would grow with the months collected while the model needs only the trips
+    its sampled rows came from (ADR-0061).
+    """
+    if only is None:
+        rows = await conn.fetch(
+            """
+            select distinct a.start_date, a.trip_id, s.stop_sequence, s.stop_id
+            from arrivals a
+            join stop_times s
+              on s.feed_version = a.feed_version and s.trip_id = a.trip_id
+            where a.start_date between $1 and $2
+            order by a.start_date, a.trip_id, s.stop_sequence
+            """,
+            first_day,
+            last_day,
+        )
+    else:
+        keys = sorted(only)
+        rows = await conn.fetch(
+            """
+            select distinct a.start_date, a.trip_id, s.stop_sequence, s.stop_id
+            from unnest($3::date[], $4::text[]) as k(d, t)
+            join arrivals a on a.start_date = k.d and a.trip_id = k.t
+            join stop_times s
+              on s.feed_version = a.feed_version and s.trip_id = a.trip_id
+            where a.start_date between $1 and $2
+            order by a.start_date, a.trip_id, s.stop_sequence
+            """,
+            first_day,
+            last_day,
+            [k[0] for k in keys],
+            [k[1] for k in keys],
+        )
     stops: dict[tuple[date, str], list[tuple[int, str]]] = {}
     for row in rows:
         stops.setdefault((row["start_date"], row["trip_id"]), []).append(
@@ -220,8 +247,17 @@ async def run_phase5(
     train_to: date,
     test_from: date,
     test_to: date,
+    *,
+    lgbm_source: str = SOURCE_LGBM,
+    half_life_days: float | None = None,
+    budget_rows: int | None = None,
 ) -> dict[str, int]:
-    """Fit, predict and score all three predictors on the test window."""
+    """Fit, predict and score all three predictors on the test window.
+
+    `lgbm_source` names the stored rows, so two training rules can be scored on the
+    same week side by side. `half_life_days` and `budget_rows` switch on the
+    expanding window (ADR-0061); left unset, training is exactly as before.
+    """
     import lightgbm as lgb
 
     if train_to >= test_from:
@@ -257,9 +293,18 @@ async def run_phase5(
                 "test": f"{test_from}..{test_to}",
             },
         )
-        train_contexts = await load_training_contexts(conn, train_from, train_to)
+        train_contexts = await load_training_contexts(
+            conn, train_from, train_to, half_life_days=half_life_days, budget_rows=budget_rows
+        )
         test_contexts = await load_evaluation_contexts(conn, test_from, test_to)
-        train_stops = await load_trip_stops(conn, train_from, train_to)
+        train_stops = await load_trip_stops(
+            conn,
+            train_from,
+            train_to,
+            only={(c.start_date, c.trip_id) for c in train_contexts}
+            if budget_rows is not None
+            else None,
+        )
         test_stops = await load_trip_stops(conn, test_from, test_to)
 
         # Spans both windows deliberately. Unlike the segment means this is not a
@@ -358,7 +403,7 @@ async def run_phase5(
         for source, predictions in (
             (SOURCE_PERSIST, persist),
             (SOURCE_SEGMENT, segment),
-            (SOURCE_LGBM, lgbm),
+            (lgbm_source, lgbm),
         ):
             written[source] = await store_predictions(conn, source, predictions)
             log.info("stored predictions", extra={"source": source, "rows": written[source]})
@@ -387,7 +432,7 @@ async def run_phase5(
                                     mae_by_horizon, notes)
             values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11)
             """,
-            SOURCE_LGBM,
+            lgbm_source,
             train_from,
             train_to,
             test_from,
@@ -395,7 +440,14 @@ async def run_phase5(
             len(y_train),
             len(test_contexts),
             json.dumps(list(FEATURE_NAMES)),
-            json.dumps({**LGBM_PARAMS, "num_boost_round": LGBM_ROUNDS}),
+            json.dumps(
+                {
+                    **LGBM_PARAMS,
+                    "num_boost_round": LGBM_ROUNDS,
+                    "half_life_days": half_life_days,
+                    "budget_rows": budget_rows,
+                }
+            ),
             json.dumps(summary),
             f"segment stats fit through {means.fit_through}",
         )
@@ -423,6 +475,11 @@ def main() -> None:
     parser.add_argument("--train-to", required=True)
     parser.add_argument("--test-from", required=True)
     parser.add_argument("--test-to", required=True)
+    # Expanding window (ADR-0061). All three are off by default, which reproduces
+    # the original fixed window exactly.
+    parser.add_argument("--lgbm-source", default=SOURCE_LGBM)
+    parser.add_argument("--half-life-days", type=float, default=None)
+    parser.add_argument("--budget-rows", type=int, default=None)
     args = parser.parse_args()
 
     settings = Settings.from_env()
@@ -437,6 +494,9 @@ def main() -> None:
                 date.fromisoformat(args.train_to),
                 date.fromisoformat(args.test_from),
                 date.fromisoformat(args.test_to),
+                lgbm_source=args.lgbm_source,
+                half_life_days=args.half_life_days,
+                budget_rows=args.budget_rows,
             )
         finally:
             await pool.close()

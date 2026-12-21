@@ -2615,3 +2615,205 @@ rerun, which needs the API up to list the routes.
 OpenStreetMap and shipped it as a file, rather than depending on a public API at
 runtime. I was careful to say it is scenery. If I wanted it in the model, I would
 have to prove it with a held-out test, not assert it."
+
+
+## ADR-0059: A bus held at its first stop is not running early
+
+**Status:** Accepted
+
+**The failure.** A rider's replay of route 235 showed us off by exactly 5.00
+minutes at Del Lago while MTS was off by 1.43. The trip's first stop was reached at
+6:55 PM, 39 minutes before its scheduled 7:34 PM departure, and the bus waited. The
+model read that as a vehicle 39 minutes ahead of schedule, predicted the next stop a
+few minutes after the 6:55 anchor, which was already in the past, and the clamp
+(ADR-0044) pinned the prediction to the moment it was made at every horizon. MTS
+predicted 7:43 to 7:44 PM because it knows the schedule holds a bus at a terminal.
+The actual arrival was 7:42:34 PM. The two baselines were worse, off by 38 and 22
+minutes.
+
+**Decision.** When the anchor is the first stop of its trip and the bus arrived
+before its scheduled time, the anchor instant becomes the scheduled time. Three
+places change, all for the LightGBM model only:
+
+- the training label is measured from that effective anchor, so a 47 minute layover
+  is not learned as the travel time of a 9 minute segment;
+- the prediction is the effective anchor plus predicted travel time;
+- two features are added, `anchor_hold_seconds` and `anchor_is_first_stop`, and
+  `minute_of_day` uses the effective anchor.
+
+"First stop" comes from the schedule (no earlier stop_sequence on the trip), not
+from `stop_sequence == 1`: 7,958 of 123,552 trips start at 2.
+
+**Why this is legal under ADR-0038.** It uses the anchor's observed arrival and the
+published schedule, both known at the cutoff. It uses nothing from MTS's
+predictions, and it is not derived from the target.
+
+**What was left alone.** `persist_delay` and `segment_mean` keep their published
+definitions, so every earlier baseline row stays comparable. The 7 day training
+rule and every hyperparameter are unchanged.
+
+**Result.** One run per week, no tuning, MAE in seconds, same rows before and
+after (Nov 30 to Dec 6 measured on the row level; the other two against the MAE
+recorded when each week was first scored, rounded to whole seconds):
+
+| Test week | 1 min | 5 min | 10 min | 20 min |
+| --- | --- | --- | --- | --- |
+| Nov 9 to 15 | 32 to 32.1 | 61 to 59.5 | 83 to 80.4 | 119 to 109.4 |
+| Nov 16 to 22 | 33 to 32.7 | 62 to 61.0 | 85 to 81.6 | 119 to 109.2 |
+| Nov 30 to Dec 6 | 30.3 to 30.2 | 58.9 to 58.2 | 83.6 to 81.6 | 123.6 to 116.5 |
+
+Predictions off by 5 minutes or more at 20 minutes fell from 7.6% to 6.7% in the
+Nov 30 week and are 4.9% and 5.2% in the other two. The Route 235 arrival is now
+predicted at 7:43:45 PM, off by 72 seconds at every horizon.
+
+**What it did not fix.** Rows pinned at the clamp floor barely moved: 10.3% to
+10.3% at one minute and 0.88% to 0.80% at five. Most of them are not first-stop
+layovers. The stale anchor (a median of 11 stops back at the 10 minute horizon,
+ADR-0044) is the likelier cause and is the next thing to measure.
+
+**Not comparable.** The Nov 23 to 29 week was left out of the table. Its MTS MAE is
+68.7 s at one minute now against 49 s when first scored, because its arrival set was
+rebuilt from merged GPS (ADR-0053), so old and new numbers measure different rows.
+
+**Rejected.** Clamping the anchor delay to zero for every stop: a bus mid-route
+really can run early, and only a first stop forces a wait. Fixing it in the
+clamp alone: the training labels would still teach the layover as driving time.
+
+**What breaks at scale.** Only the first stop is held. A layover at a mid-route
+timepoint looks the same to the model and is not handled. The schedule has no
+explicit timepoint flag in the feed we use, so extending this needs one inferred
+from the data.
+
+**In an interview.** "A user's replay showed a 5 minute miss. I traced it to a
+terminal layover the model read as a fast bus, fixed it using only the schedule,
+and checked it across three weeks with one pre-set change. It is a 7 to 10 second
+gain at 20 minutes and almost nothing at one minute, and I report the part it did
+not fix."
+
+
+## ADR-0060: Weekly scoring runs on a second, short-lived EC2 instance
+
+**Status:** Accepted, schedule disabled until a first run is watched
+
+**Decision.** A weekly job scores each complete, unscored Monday to Sunday week and
+loads the result into the collector's tables. It runs on a separate instance
+launched by EventBridge Scheduler on Tuesdays at 05:00 Pacific, so nothing depends
+on a personal machine being awake. It supersedes the "the laptop trains" half of
+ADR-0049 and keeps the rule that the collector never trains.
+
+**How.** The instance asks the collector over SSM to copy the tables the model
+reads to S3, restores them into a throwaway Postgres, runs the same `ontime-model`
+code as `make model`, and sends the scored rows back for the collector to load in
+one transaction behind the arrival-match check from `ship-model.sh`. The
+`model_runs` row is written last, so a failed week is picked again next run. The
+instance terminates itself, and an alarm fires on a failed run. Window selection is
+a pure function (`ontime_sd/weekly.py`) with fixed rules: a week is eligible once
+the 7 days before it are scored, and training uses all history thinned by age
+(ADR-0061). The schedule therefore cannot be used to tune against a test week.
+
+**Why not the collector.** ADR-0049: training starved a t4g.small and cost ten
+minutes of unrecoverable data. **Why not the laptop.** It has to be awake and on
+the network. **Why not a permanent second box.** It would bill all week for a job
+that runs under an hour.
+
+**Rejected.** Exposing Postgres to the trainer, which means reconfiguring or
+replacing the collector. Changing the collector's `user_data` replaces the
+instance, so every change here is additive and `ami` is now in `ignore_changes`.
+
+**Known limits.**
+- The account is on the AWS Free plan, which only allows small instance types
+  (largest 8 GB). The r7g.large template will be rejected until the account is
+  upgraded, so the schedule stays disabled.
+- The alarm catches failed runs, not runs that never start.
+- A rebuild of the headline summary that fails after a week loads is not retried.
+  That week is no longer picked, and needs `refresh_headline_summary` by hand.
+- The job script has been checked for syntax only. It has not run on AWS.
+
+**In an interview.** "Training moved off the laptop but not onto the box that
+collects. A throwaway instance does the work and then deletes itself, and the
+collector only ever does a cheap export and a transactional load."
+
+
+## ADR-0061: Train on all collected history, thinned by age, and test it before adopting it
+
+**Status:** Accepted. The protocol below was written before any result existed, and the adoption rule it states was met.
+
+**Decision under test.** Today the LightGBM model trains on the 7 days before the
+test week. The proposal is to train on everything collected up to the day before the
+test week, with older days counting for less, so the model has more to learn from as
+the collection grows. The segment means already use all history (segments.py has no
+lower bound), so this changes only the LightGBM training set.
+
+**How.** Each training day `a` days before the train end is kept with probability
+`s * 0.5 ** (a / 28)`, capped at 1, with the single scale `s` solved so the
+expected number of rows is 10,000,000. Keeping a row with probability equal to its
+weight is, in expectation, training on every row with that weight, and it is the
+only version that fits in 16 GB. The sample is hash based, so a rerun reproduces
+it. If the history fits the budget nothing is thinned.
+
+**Fixed in advance, and not to be tuned on these weeks:** half-life 28 days, row
+budget 10,000,000, everything else (features, hyperparameters, the early stopping
+rule) unchanged. The budget is about the size of the 7 day runs (6.2M to 9.9M
+rows), so this compares the same amount of training data spread over a longer
+history, not simply more data.
+
+**Test.** Three weeks, the same as the layover check: Nov 9 to 15, Nov 16 to 22 and
+Nov 23 to 29, each trained on Sep 28 up to the day before the week. Both rules are
+scored on the same arrivals in the same database, as `lgbm` (7 day, layover fix
+included) and `lgbm_expanding`, so the comparison does not depend on any earlier
+published number. Metric: MAE by horizon.
+
+**Adoption rule.** Adopt the expanding window only if, over the three weeks, it has
+lower MAE at 3 or more of the 4 horizons in at least 2 of the 3 weeks, and is not
+worse than the 7 day rule by more than 1 second at any horizon in any week. If it
+fails, the 7 day rule stays, and the result is reported anyway. The 7 day result
+stays in the README as the baseline either way.
+
+**Rejected.** Training on all rows with no budget: does not fit in memory, and
+silently sampling to fit would hide the very thing being tested. Tuning the
+half-life on the test weeks: that is tuning against the test window.
+
+**Limits.** Three weeks is a small sample. The window of history available (about
+6 to 8 weeks before each test week) is short, so this says little about months of
+history. Schedules change, and old data can mislead as well as help, which is what
+the decay is for.
+
+**Results.** Three weeks, both rules scored on the same arrivals and the same
+rows (n between 320,500 and 574,688 per cell). Expanding trained on 10.0M rows per
+week, the 7 day runs on 6.2M to 9.9M. MAE in seconds:
+
+| Test week | Rule | 1 min | 5 min | 10 min | 20 min |
+| --- | --- | --- | --- | --- | --- |
+| Nov 9 to 15 | 7 day | 32.1 | 59.5 | 80.4 | 109.4 |
+| | expanding | 31.5 | 58.6 | 79.0 | 107.4 |
+| Nov 16 to 22 | 7 day | 32.7 | 61.0 | 81.6 | 109.2 |
+| | expanding | 32.3 | 60.4 | 80.3 | 107.4 |
+| Nov 23 to 29 | 7 day | 31.9 | 58.8 | 78.3 | 104.9 |
+| | expanding | 31.4 | 57.7 | 76.4 | 101.4 |
+
+Expanding was lower in all 12 week and horizon cells and never worse, so the
+adoption rule is met. The gain grows with the horizon (0.3 to 0.6 s at one minute,
+1.8 to 3.5 s at twenty) and with the amount of history behind the week: the largest
+gain at every horizon is the last week, which had the longest history. Predictions
+off by 5 minutes or more at 20 minutes fell from 4.24% to 3.89% in that week.
+
+**Read it for what it is.** The gains are small, a few tenths of a second at short
+horizons, and there is no significance test: the claim is that the sign was the
+same in 12 of 12 cells. Both rules had about the same number of training rows, so
+the gain comes from older days and not from more rows. Three weeks with 6 to 8
+weeks of history says little about months of it. The 7 day result is the baseline
+and stays in the README.
+
+**What changed in the code.** The weekly job trains from the first collected day
+with half-life 28 and a 10,000,000 row budget (constants in `ontime_sd/weekly.py`),
+and the eligibility rule still needs the 7 days before a week to be scored.
+`load_trip_stops` loads only the trips the sampled rows came from, because the row
+count is capped but the history is not. The first version of this experiment lost
+its predictions: `prediction_errors.source` is limited to four names by a check
+constraint, so the experiment was run in a scratch copy with it relaxed. Adopting
+the rule needed no migration because the adopted model is stored as `lgbm`.
+
+**What breaks at scale.** The sample is bounded but the fit of segment stats and the
+per day count pass scan all history, so they grow with it. The decay assumes the
+network changes slowly. A service change (a route restructure) invalidates older
+days faster than a 28 day half-life forgets them, and there is no detector for that.
