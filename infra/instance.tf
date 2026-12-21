@@ -53,6 +53,15 @@ resource "aws_instance" "collector" {
   # disposable and the data volume is not.
   user_data_replace_on_change = true
 
+  # The AMI id is resolved from the "latest AL2023" SSM parameter, which AWS moves
+  # forward every few weeks. Without this, the next plan after any such release
+  # wants to REPLACE the collector, and a rebuild is a collection gap that cannot
+  # be backfilled. The image is upgraded deliberately, by removing this line for
+  # one planned apply, never as a side effect of an unrelated change.
+  lifecycle {
+    ignore_changes = [ami]
+  }
+
   tags = { Name = "ontime-sd-collector" }
 }
 
