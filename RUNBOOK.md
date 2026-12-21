@@ -418,16 +418,25 @@ until they are rebuilt. Rebuild the test window once, on the host:
 
 ### The map data is empty or stale on the live site
 
-The stop list, data quality, recorded trips and the per stop bias are held for 30
-minutes and refreshed in the background (ADR-0064). The last values are in
-`api_cache`, so a restart starts with them. Right after a deploy that adds a new view,
-the first compute runs inline and can take a few minutes. To see what is held and how
-old it is:
+The stop list and data quality are held for 30 minutes and refreshed in the background
+(ADR-0064). The last values are in `api_cache`, so a restart starts with them:
 
     select key, computed_at, now() - computed_at as age from api_cache order by key;
 
 To force a refresh, delete the row (`delete from api_cache where key like '%:stops:%'`)
 and the next request recomputes it.
+
+### Arrival times show no correction, or Drive has no trips
+
+The per stop bias, the route early tail and the replay list come from tables the
+nightly scoring job builds (ADR-0065). If they are empty, arrivals show MTS's own time
+and Drive lists nothing. Check when they were built:
+
+    select name, rows, refreshed_at from serving_tables_refreshed order by name;
+
+Rebuild by hand on the host (a few minutes, batch timeout):
+
+    make serving-tables
 
 ### Tearing it down
 

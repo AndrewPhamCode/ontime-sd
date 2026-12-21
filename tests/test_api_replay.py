@@ -14,6 +14,7 @@ import httpx
 import pytest_asyncio
 
 from ontime_sd.api import create_app
+from ontime_sd.serving_tables import refresh_serving_tables
 from tests.conftest import make_settings
 
 DAY = date(2026, 10, 2)
@@ -32,6 +33,10 @@ async def clean(db_pool: asyncpg.Pool) -> AsyncIterator[None]:
         "routes",
         "stops",
         "vehicle_positions",
+        "stop_route_bias",
+        "route_bias",
+        "route_early_tail",
+        "replay_candidates",
         "feed_versions",
     )
 
@@ -150,6 +155,7 @@ async def test_lists_only_trips_meeting_the_label_standard(
     await _seed(db_pool, "good-trip", gap=30)
     await _seed(db_pool, "guessed-trip", gap=900)
 
+    await refresh_serving_tables(db_pool)
     response = await client.get("/api/replay/trips", params={"min_stops": 2})
 
     assert response.status_code == 200
@@ -171,6 +177,7 @@ async def test_skips_trips_without_predictions_and_overnight_trips(
         origin=datetime(2026, 10, 2, 9, 0, tzinfo=UTC),
     )
 
+    await refresh_serving_tables(db_pool)
     response = await client.get("/api/replay/trips", params={"min_stops": 2})
 
     assert [t["trip_id"] for t in response.json()] == ["good-trip"]
@@ -200,6 +207,7 @@ async def test_list_spreads_across_days_instead_of_taking_only_the_newest(
         day=older,
     )
 
+    await refresh_serving_tables(db_pool)
     response = await client.get("/api/replay/trips", params={"min_stops": 2, "limit": 2})
 
     trips = response.json()

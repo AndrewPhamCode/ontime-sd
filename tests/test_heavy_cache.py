@@ -11,7 +11,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from ontime_sd.api import _BIAS_CODEC, _EARLY_TAIL_CODEC, create_app
+from ontime_sd.api import create_app
 from ontime_sd.heavy_cache import CACHE_VERSION, HeavyCache
 from tests.conftest import make_settings
 
@@ -149,15 +149,6 @@ async def test_a_row_from_another_version_is_ignored(db_pool: asyncpg.Pool) -> N
     assert await cache.get("k", produce) == 9
 
 
-def test_the_bias_tables_survive_json() -> None:
-    bias = {"stop_route": {("s1", "r1"): (12, -30.5)}, "route": {"r1": (40, 12.0)}}
-    assert _BIAS_CODEC.decode(json.loads(json.dumps(_BIAS_CODEC.encode(bias)))) == bias
-    tails = {"r1": (40, 12.0, 180.0)}
-    assert (
-        _EARLY_TAIL_CODEC.decode(json.loads(json.dumps(_EARLY_TAIL_CODEC.encode(tails)))) == tails
-    )
-
-
 async def _get(app, url: str) -> dict:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -206,7 +197,7 @@ async def test_data_quality_wording_follows_the_filter_not_the_cache(
 async def test_warming_stores_every_slow_view(db_pool: asyncpg.Pool) -> None:
     app = create_app(make_settings(), pool=db_pool, persist_cache=True)
 
-    assert await app.state.warm_heavy() == 5
+    assert await app.state.warm_heavy() == 2
 
     keys = {r["key"] for r in await db_pool.fetch("select key from api_cache")}
-    assert len(keys) == 5
+    assert len(keys) == 2

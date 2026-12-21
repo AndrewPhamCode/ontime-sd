@@ -18,6 +18,7 @@ import pytest_asyncio
 from ontime_sd import trip_plan as tp
 from ontime_sd.api import DIRECT_RIDES_SQL, create_app
 from ontime_sd.config import SERVICE_TZ
+from ontime_sd.serving_tables import refresh_serving_tables
 from tests.conftest import make_settings
 
 VERSION = "c" * 64
@@ -119,7 +120,14 @@ def test_arrive_by_prefers_leaving_later() -> None:
 @pytest_asyncio.fixture(loop_scope="session")
 async def clean(db_pool: asyncpg.Pool) -> AsyncIterator[None]:
     async def wipe() -> None:
-        for table in ("predictions", "prediction_errors", "feed_versions"):
+        for table in (
+            "predictions",
+            "prediction_errors",
+            "stop_route_bias",
+            "route_bias",
+            "route_early_tail",
+            "feed_versions",
+        ):
             await db_pool.execute(f"truncate {table} cascade")
 
     await wipe()
@@ -428,6 +436,7 @@ async def test_measured_history_corrects_the_time_and_sets_the_margin(
             arrived,
             error,
         )
+    await refresh_serving_tables(db_pool)
 
     option = (await _plan(client))["options"][0]
     assert option["departure_basis"] == "corrected"

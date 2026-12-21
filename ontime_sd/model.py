@@ -455,6 +455,10 @@ async def run_phase5(
     # The page reads a precomputed summary of prediction_errors, so refresh it for
     # the days just scored. See ADR-0054.
     await refresh_headline_summary(pool, days_in(test_from, test_to))
+    # LGBM rows decide which trips can be replayed (ADR-0065).
+    from ontime_sd.serving_tables import refresh_serving_tables
+
+    await refresh_serving_tables(pool)
 
     written["train_rows"] = len(y_train)
     written["test_rows"] = len(test_contexts)

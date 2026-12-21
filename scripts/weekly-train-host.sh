@@ -245,6 +245,8 @@ SQL
     for day in $(seq 0 6); do
       printf "select refresh_headline_summary('%s'::date + %s);\n" "$TEST_FROM" "$day"
     done
+    # The API's bias, early tail and replay tables (ADR-0065).
+    printf "select refresh_serving_tables();\n"
   } | gzip -c > "$STAGE/load.sql.gz"
 
   aws s3 cp "$STAGE/load.sql.gz" "s3://$B/$PFX/load-$TEST_FROM.sql.gz" --only-show-errors

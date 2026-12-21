@@ -242,6 +242,11 @@ for day in $(psql "$LOCAL_URL" -tAc "select d::date from generate_series('$TEST_
   echo "    $day: $rows summary rows"
 done
 
+# The replay list depends on which trips have LGBM rows, and the API reads it from a
+# table rather than scanning (ADR-0065). One call, a few minutes on the host.
+echo "==> rebuilding the serving tables (bias, early tail, replay)"
+ssh "$HOST" "$C_REMOTE psql -U ontime -d ontime_sd -tAc \"select refresh_serving_tables()\"" >/dev/null
+
 cat <<NOTES
 
 ==> shipped. The host now has a model run, so /api/window stops saying

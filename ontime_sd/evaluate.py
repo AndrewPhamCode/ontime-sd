@@ -155,6 +155,11 @@ async def evaluate_days(
     # it for the days it touched. Skipping this leaves the page on stale numbers
     # with nothing saying so. See ADR-0054.
     await refresh_headline_summary(pool, days)
+    # The bias, early tail and replay list the API serves come from these rows too
+    # (ADR-0065). Imported here: serving_tables imports this module.
+    from ontime_sd.serving_tables import refresh_serving_tables
+
+    await refresh_serving_tables(pool)
     return written
 
 
