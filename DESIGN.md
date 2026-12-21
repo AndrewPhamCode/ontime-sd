@@ -2937,7 +2937,14 @@ stock colour.
 
 ## ADR-0064: Slow views are served from a held value, refreshed in the background, and stored across restarts
 
-**Status.** Accepted.
+**Status.** Accepted, narrowed by ADR-0065. It now covers the stop list and data
+quality only. The bias, early tail and replay list moved to tables the pipeline builds.
+
+**Correction.** The problem statement below says three copies of the bias query ran
+at once. That was wrong: it was one query, shown three times by `pg_stat_activity`
+because Postgres ran it with two parallel workers. The cache in this record could not
+fix the bias either: the query takes about five minutes, the serving timeout cancels it
+at 30 s, so it never produced a value to hold. ADR-0065 records the actual fix.
 
 **Problem.** After ADR-0062 the summary views were fast, yet the page still failed to
 load its map data. The host was never idle: load sat near 4 and `select count(*) from
@@ -2989,3 +2996,54 @@ refresh can wait behind others. The in memory copy and the lock are per process,
 second API worker would hold its own copy and refresh it separately, though both read
 the same table on start. The scans themselves still grow with history, and the bias scan
 is the one to replace with a summary table first.
+
+## ADR-0065: The bias, early tail and replay list are built by the pipeline, not the API
+
+**Status.** Accepted.
+
+**Problem.** Arrival times at a stop never loaded. `/api/stops/{id}/upcoming` needs
+MTS's measured bias per stop and route, which the API computed from every MTS row in
+`prediction_errors` (8 GB). Run alone on the host with no limit, one of its two queries
+took 311 s. The serving timeout is 30 s, so it was cancelled every time: Postgres logged
+61 cancelled statements in 30 minutes, nothing was ever cached, and every click started
+it again. The trip planner had the same dependency, and the replay list (a full pass
+over `arrivals` plus a probe of `prediction_errors` per trip) also never finished.
+ADR-0064's cache could not help: there was never a value to hold.
+
+The design error was putting batch outputs in the request path. These numbers change
+when the nightly pipeline scores new arrivals and at no other time.
+
+**Decision.** Migration 010 adds `stop_route_bias`, `route_bias`, `route_early_tail`
+and `replay_candidates`, and `refresh_serving_tables()` rebuilds all four in one
+transaction, so a reader sees the old rows until the new ones commit.
+
+- *Who builds them.* `evaluate_days` (the nightly scoring job), `run_phase5`,
+  `ship-model.sh` and the weekly job, each after it writes `prediction_errors`, with the
+  batch timeout. `make serving-tables` rebuilds them by hand.
+- *Bias and early tail.* One scan of the MTS rows into a temp table, then three
+  group-bys, at every horizon. The same population as the live queries: a test compares
+  the tables with the old queries at every horizon.
+- *Replay.* The table holds every trip that meets the label and daylight standard on
+  its own, with its coverage count and, for covered trips, its ping count. The API still
+  ranks each day's trips, takes the per day pool, then cuts on coverage, in the order the
+  live query did, so any `limit` and `min_stops` give the same list as before.
+- *Reads.* The API reads the bias for a horizon (a few thousand rows) and replay
+  candidates from small tables behind the ordinary 60 s cache. Empty tables mean no
+  correction: arrivals show MTS's own time, which is the honest answer when no history
+  has been measured.
+
+**Rejected.**
+
+- *A longer timeout for these queries.* A visitor would wait five minutes, and the scan
+  would still saturate the disk for every other request.
+- *Per day partial sums, refreshed per day like the headline summary.* Right for the
+  means, but the early tail is a percentile, which needs a per route histogram per day.
+  A full rebuild once a night is a few minutes and simpler.
+- *Upgrading the instance or raising `shared_buffers` first.* Worth doing, but a five
+  minute scan in the request path is wrong on any host.
+
+**What breaks at scale.** The rebuild scans all MTS rows and all arrivals, so it grows
+with history: minutes now, longer as months accumulate. Moving it to per day partial
+sums is the next step once it costs more than the nightly window allows. The bias is
+over all history with no decay, so a route change is diluted by older data; that is the
+existing definition, kept unchanged here.
