@@ -2934,3 +2934,58 @@ one per vehicle if it ever matters. The glass blur costs GPU on weak phones; a
 solid fill is used where `backdrop-filter` is unsupported. The dark overrides name
 upstream layer ids, so a renamed layer is skipped and that layer falls back to the
 stock colour.
+
+## ADR-0064: Slow views are served from a held value, refreshed in the background, and stored across restarts
+
+**Status.** Accepted.
+
+**Problem.** After ADR-0062 the summary views were fast, yet the page still failed to
+load its map data. The host was never idle: load sat near 4 and `select count(*) from
+arrivals` took 24 s. Three copies of the per stop bias query (`prediction_errors`,
+8 GB) were running at once, 8 s or more each. That query has a 60 s TTL, so while
+anyone used the page it re-scanned the table about every minute. On a 1.8 GB host
+that saturates the disk, and every other scan (the stop list, data quality, recorded
+trips) queued behind it. Those three were slow because of the bias scan, not because
+of their own queries. Separately, `/api/replay/trips` was not cached at all and scanned
+all 4.2M arrivals per call.
+
+**Decision.** A second cache, `HeavyCache`, for views that scan a large table and
+change only when the nightly pipeline runs: the stop list, data quality, recorded trips,
+and the per stop bias and early tail.
+
+- *Stale while revalidate.* A value older than 30 minutes is returned at once and
+  refreshed in the background. Once any value exists, no visitor waits for a scan.
+- *One heavy query at a time.* A single slot across every key, so the scans cannot
+  overlap each other or starve the live endpoints. This is the fix for the saturation;
+  the longer lifetime alone would only make it happen less often.
+- *Stored in `api_cache` (migration 009).* Memory is lost at every deploy, and a cold
+  start meant minutes of scans with a visitor waiting. A restart now reads the last
+  values from the table. Keys carry a version prefix, so a change to what is stored
+  makes old rows unreachable instead of misread.
+- *A warmer.* Every five minutes it touches each of these views in the order a page open
+  needs them. It starts a refresh only for a stale one, so it is cheap when nothing is
+  due, and it is the only thing that computes a never seen view inline.
+- *Data quality does the scan once.* The arrival total is the sum of the band counts it
+  already computes, which drops the third pass over `arrivals`. The caveat wording
+  depends on the filter, so it is built per request and only the numbers are held.
+- Persistence is on when the API owns its pool, and off when a test injects one, so one
+  test's stored answers cannot reach the next.
+
+**Rejected.**
+
+- *A longer TTL on the existing cache.* The first visitor after each expiry still waits
+  for the scan, and several at once start several scans.
+- *Precomputing the bias into a summary table, as for the headline.* Right for the mean
+  but the early tail needs a per route histogram of signed error, which is large. A
+  candidate for later, and it would remove the scan rather than hide it.
+- *Warming before the API accepts requests.* Delays every deploy by the length of the
+  scans and returns 502 meanwhile.
+
+**Cost.** Data up to 30 minutes old for these views, in a system where they change
+nightly. After a deploy that adds a key, the first compute is inline and slow, once.
+
+**What breaks at scale.** The single slot serialises refreshes, so with many keys a
+refresh can wait behind others. The in memory copy and the lock are per process, so a
+second API worker would hold its own copy and refresh it separately, though both read
+the same table on start. The scans themselves still grow with history, and the bias scan
+is the one to replace with a summary table first.
