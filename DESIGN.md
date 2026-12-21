@@ -2817,3 +2817,60 @@ the rule needed no migration because the adopted model is stored as `lgbm`.
 per day count pass scan all history, so they grow with it. The decay assumes the
 network changes slowly. A service change (a route restructure) invalidates older
 days faster than a 28 day half-life forgets them, and there is no detector for that.
+
+## ADR-0063: The main map is full-bleed under Apple Maps style glass, with the Drive buses on it
+
+**Status:** Accepted
+
+The map was a 380 px sidebar beside a map, under an app bar, with the search box
+and legend floating loose over the tiles. The map is the product, and the chrome
+took a quarter of the screen. This is presentation only; it does not touch
+prediction or evaluation, and the corrected-versus-MTS comparison stays on screen
+in the arrivals rows.
+
+**Decision.**
+- The map fills the viewport. Search, place chips, arrivals and the trip planner
+  share one translucent card (`backdrop-filter` blur) in the top left. On a phone
+  the same card is a bottom sheet that rests at three heights (peek, half, full),
+  dragged with pointer events and no gesture library. Round controls (menu, tilt,
+  locate, zoom) float on the right. Drive and the accuracy page move into the
+  menu, and the app bar only appears on those two screens.
+- Light and dark each have their own basemap: OpenFreeMap Liberty and Dark.
+  Changing theme calls `setStyle(url, { diff: false })` and rebuilds every layer
+  on `style.load`. Dark is tuned in `map/darkTune.ts`, because the stock style
+  draws roads at #181818 on #0c0c0c, and it gains extruded buildings.
+- Stops are round markers rather than pins. Live vehicles are the Drive 3D buses
+  and trolleys (ADR-0056), drawn from one Three.js scene in one custom layer
+  (`map/fleetLayer.ts`). Each vehicle is a clone sharing the prototype's geometry
+  and materials. Below zoom 13 the flat sprites remain, because a 3D model a few
+  pixels across is a smudge. The tilt button pitches to 58 degrees, where
+  buildings extrude and the models read as buses.
+
+**Why these.**
+- Liberty over Positron: Positron is grey enough that land, parks and water do not
+  separate, so it does not read as Apple Maps. Fiord was too blue. Liberty has the
+  warm land, green parks and blue water, and extruded buildings at tilt.
+- `diff: false`: by default MapLibre patches the old style into the new one in
+  place, which silently deletes every layer added on top and never fires
+  `style.load`. The first dark mode build lost all stops and labels that way.
+- One scene for the fleet, not one custom layer per bus: a layer is a GL state
+  setup per frame, a clone is a matrix.
+
+**Presentation choices that are not data.** Buses are drawn at about 36 px long
+while zoomed out and 1.5 times real size when zoomed in, and 1.5 times wider and
+taller than real throughout, because a true-size bus is a thin stick from above.
+Position, heading and route are untouched, and the sprite and the model are fed
+the same glided positions so they never disagree.
+
+**Rejected.** Mapbox or Google tiles for a closer match (paid, and a licence we
+would have to defend). A drag library for the sheet (one axis of drag does not
+justify a dependency). Keeping the sidebar on desktop (it is what made the map
+feel like a form).
+
+**What breaks at scale.** Draws are capped at 160 vehicles on screen and culled to
+the viewport, but each bus is about 40 meshes, so a full fleet at once is a few
+thousand draw calls. Merging each prototype into one geometry would cut that to
+one per vehicle if it ever matters. The glass blur costs GPU on weak phones; a
+solid fill is used where `backdrop-filter` is unsupported. The dark overrides name
+upstream layer ids, so a renamed layer is skipped and that layer falls back to the
+stock colour.

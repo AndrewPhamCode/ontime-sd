@@ -27,6 +27,20 @@
   --status-serious: #ec835a;
   --status-critical: #d03b3b;
 
+  /* Map screen (Apple Maps style). The glass is a translucent surface that the
+     map shows through; --glass-solid is the fallback where blur is unsupported
+     and the colour for anything that must stay opaque, like a dropdown. */
+  --accent: #007aff;
+  --glass: rgba(255, 255, 255, 0.76);
+  --glass-solid: #ffffff;
+  --glass-border: rgba(0, 0, 0, 0.09);
+  --fill: rgba(120, 120, 128, 0.12);
+  --shadow-float: 0 8px 28px rgba(0, 0, 0, 0.16), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  --map-label: #3a3a3c;
+  --map-label-halo: #ffffff;
+  --map-stop: #007aff;
+  --map-stop-selected: #ff9500;
+  --map-stop-ring: #ffffff;
   --radius: 10px;
   --gap: 20px;
   --font: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif;
@@ -44,6 +58,17 @@
     --grid: #2c2c2a;
     --axis: #383835;
     --border: rgba(255, 255, 255, 0.1);
+    --accent: #0a84ff;
+    --glass: rgba(40, 40, 42, 0.74);
+    --glass-solid: #2c2c2e;
+    --glass-border: rgba(255, 255, 255, 0.12);
+    --fill: rgba(120, 120, 128, 0.36);
+    --shadow-float: 0 8px 28px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(255, 255, 255, 0.1);
+    --map-label: #e5e5ea;
+    --map-label-halo: #1c1c1e;
+    --map-stop: #0a84ff;
+    --map-stop-selected: #ff9f0a;
+    --map-stop-ring: #2c2c2e;
 
     --series-lgbm: #3987e5;
     --series-mts: #d95926;
@@ -62,6 +87,18 @@
   --grid: #2c2c2a;
   --axis: #383835;
   --border: rgba(255, 255, 255, 0.1);
+
+  --accent: #0a84ff;
+  --glass: rgba(40, 40, 42, 0.74);
+  --glass-solid: #2c2c2e;
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --fill: rgba(120, 120, 128, 0.36);
+  --shadow-float: 0 8px 28px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(255, 255, 255, 0.1);
+  --map-label: #e5e5ea;
+  --map-label-halo: #1c1c1e;
+  --map-stop: #0a84ff;
+  --map-stop-selected: #ff9f0a;
+  --map-stop-ring: #2c2c2e;
 
   --series-lgbm: #3987e5;
   --series-mts: #d95926;
@@ -419,98 +456,8 @@ body,
 }
 
 /* Map and the arrivals sheet beside it. */
-.app-stage {
-  flex: 1;
-  display: grid;
-  grid-template-columns: 1fr 380px;
-  min-height: 0;
-}
-
-.map-stage {
-  position: relative;
-  min-height: 0;
-}
-
-.map-overlay {
-  position: absolute;
-  top: 12px;
-  left: 12px;
-  right: 12px;
-  display: flex;
-  gap: 8px;
-  align-items: flex-start;
-  flex-wrap: wrap;
-  z-index: 2;
-  pointer-events: none;
-}
-
-.map-overlay > * {
-  pointer-events: auto;
-}
-
-.place-buttons {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.map-legend {
-  position: absolute;
-  left: 12px;
-  bottom: 12px;
-  z-index: 2;
-  display: flex;
-  gap: 14px;
-  align-items: center;
-  flex-wrap: wrap;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 6px 14px;
-  font-size: 12.5px;
-  color: var(--ink-secondary);
-}
-
-.map-legend .dot {
-  display: inline-block;
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  margin-right: 6px;
-  vertical-align: baseline;
-}
-
-.map-legend .dot.stop {
-  background: var(--series-lgbm);
-}
-.map-legend .dot.bus {
-  background: var(--status-good);
-}
-.map-legend .dot.trolley {
-  background: #4a3aa7;
-}
-.map-legend .muted {
-  color: var(--ink-muted);
-}
 
 /* Search */
-.search {
-  position: relative;
-  flex: 1 1 260px;
-  max-width: 340px;
-}
-
-.search input {
-  width: 100%;
-  font: inherit;
-  font-size: 14px;
-  padding: 9px 13px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--ink);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
-}
 
 .search-results {
   position: absolute;
@@ -555,12 +502,6 @@ body,
 }
 
 /* Arrivals sheet */
-.sheet {
-  border-left: 1px solid var(--border);
-  background: var(--surface);
-  overflow-y: auto;
-  min-height: 0;
-}
 
 .sheet-body,
 .sheet-empty {
@@ -682,25 +623,6 @@ body,
   border-top: 1px solid var(--grid);
   font-size: 12px;
   color: var(--ink-muted);
-}
-
-/* Phone: the map keeps most of the screen and the sheet sits under it. */
-@media (max-width: 860px) {
-  .app-stage {
-    grid-template-columns: 1fr;
-    grid-template-rows: 58vh 1fr;
-  }
-
-  .sheet {
-    border-left: none;
-    border-top: 1px solid var(--border);
-  }
-
-  .map-legend {
-    font-size: 11.5px;
-    gap: 10px;
-    padding: 5px 11px;
-  }
 }
 
 /* MapLibre popups should match the app rather than the library default.
@@ -960,33 +882,6 @@ body,
 }
 
 /* Sheet tabs: stop arrivals or the trip planner */
-.sheet-tabs {
-  display: flex;
-  gap: 4px;
-  padding: 10px 18px 0;
-  border-bottom: 1px solid var(--grid);
-  position: sticky;
-  top: 0;
-  background: var(--surface);
-  z-index: 3;
-}
-
-.sheet-tabs button {
-  background: none;
-  border: none;
-  border-bottom: 2px solid transparent;
-  padding: 8px 10px;
-  font: inherit;
-  font-size: 13.5px;
-  color: var(--ink-secondary);
-  cursor: pointer;
-}
-
-.sheet-tabs button.active {
-  color: var(--ink);
-  font-weight: 600;
-  border-bottom-color: var(--series-lgbm);
-}
 
 /* Trip planner */
 .trip-field {
@@ -1388,5 +1283,533 @@ body,
 
   .drive-select {
     display: none;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Map screen, Apple Maps style: a full-bleed map under floating glass.
+   --------------------------------------------------------------------------- */
+
+.map-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Everything floating shares one material. */
+.panel,
+.glass-group,
+.map-menu > .glass-btn,
+.menu-pop,
+.status-pill {
+  background: var(--glass);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  backdrop-filter: blur(28px) saturate(180%);
+  box-shadow: var(--shadow-float);
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .panel,
+  .glass-group,
+  .map-menu > .glass-btn,
+  .menu-pop,
+  .status-pill {
+    background: var(--glass-solid);
+  }
+}
+
+.panel {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  width: 380px;
+  max-height: calc(100% - 24px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  z-index: 3;
+}
+
+.panel-grip {
+  display: none;
+}
+
+.panel-head {
+  padding: 12px 12px 8px;
+  flex: none;
+}
+
+.panel-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: 0 0 16px 16px;
+}
+
+/* Search */
+.search {
+  position: relative;
+}
+
+.search input {
+  width: 100%;
+  font: inherit;
+  font-size: 15px;
+  padding: 9px 12px 9px 36px;
+  border: none;
+  border-radius: 10px;
+  background-color: var(--fill);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%238e8e93' stroke-width='2.4' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cpath d='m20 20-3.5-3.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: 11px center;
+  color: var(--ink);
+  outline: none;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.search input::placeholder {
+  color: #8e8e93;
+}
+
+.search input:focus {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.search-results {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  margin: 0;
+  padding: 5px;
+  list-style: none;
+  background: var(--glass-solid);
+  border-radius: 12px;
+  box-shadow: var(--shadow-float);
+  max-height: 320px;
+  overflow-y: auto;
+  z-index: 6;
+}
+
+.search-results button {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  background: none;
+  border: none;
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  color: var(--ink);
+}
+
+.search-results button:hover {
+  background: var(--fill);
+}
+
+.search-results .muted {
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
+.chips {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.chip {
+  flex: none;
+  border: none;
+  background: var(--fill);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  padding: 5px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.chip.on {
+  background: var(--accent);
+  color: #fff;
+}
+
+/* Stop arrivals / plan a trip */
+.segmented {
+  display: flex;
+  gap: 2px;
+  margin: 2px 12px 0;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--fill);
+}
+
+.segmented button {
+  flex: 1;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.segmented button.active {
+  background: var(--glass-solid);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+}
+
+.sheet-body,
+.sheet-empty {
+  padding: 14px 16px 20px;
+}
+
+.sheet-empty {
+  color: var(--ink-secondary);
+  font-size: 14px;
+}
+
+.sheet-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.sheet-head h2 {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+
+.sheet-close {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 50%;
+  background: var(--fill);
+  color: var(--ink-secondary);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.arrivals li {
+  border-top: 0.5px solid var(--glass-border);
+}
+
+.route-badge {
+  height: 26px;
+  border-radius: 8px;
+}
+
+.eta-main {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.sheet-foot {
+  border-top-color: var(--glass-border);
+}
+
+/* Round controls */
+.map-controls {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.zoom-controls {
+  position: absolute;
+  right: 12px;
+  bottom: 40px;
+  z-index: 3;
+}
+
+.glass-group {
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.glass-group .glass-btn + .glass-btn {
+  border-top: 0.5px solid var(--glass-border);
+}
+
+.glass-btn {
+  position: relative;
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.glass-btn:hover {
+  background: var(--fill);
+}
+
+.glass-btn[aria-pressed='true'] {
+  color: var(--accent);
+}
+
+.map-menu {
+  position: relative;
+}
+
+.map-menu > .glass-btn {
+  border-radius: 12px;
+}
+
+.modified-dot.floating {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+}
+
+.menu-pop {
+  position: absolute;
+  top: 48px;
+  right: 0;
+  width: 240px;
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  border-radius: 14px;
+}
+
+.menu-pop button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 10px;
+  border: none;
+  border-radius: 8px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.menu-pop button:hover {
+  background: var(--fill);
+}
+
+.menu-pop button.current {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.menu-icon {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  color: var(--ink-secondary);
+}
+
+.menu-pop .current .menu-icon {
+  color: var(--accent);
+}
+
+.menu-pop .modified-dot {
+  margin-left: auto;
+}
+
+/* Status pills, bottom left */
+.map-status {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: calc(100% - 100px);
+}
+
+.status-pill {
+  border: none;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+button.status-pill {
+  cursor: pointer;
+}
+
+.status-pill.warn {
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow:
+    var(--shadow-float),
+    inset 0 0 0 1.5px var(--status-warning);
+}
+
+/* The rider's own position */
+.me-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #007aff;
+  border: 3px solid #fff;
+  box-shadow:
+    0 0 0 0 rgba(0, 122, 255, 0.45),
+    0 1px 4px rgba(0, 0, 0, 0.4);
+  animation: me-pulse 2.2s ease-out infinite;
+}
+
+@keyframes me-pulse {
+  to {
+    box-shadow:
+      0 0 0 16px rgba(0, 122, 255, 0),
+      0 1px 4px rgba(0, 0, 0, 0.4);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .me-dot {
+    animation: none;
+  }
+}
+
+/* MapLibre's own attribution, quieted to match. Scoped under .maplibregl-map
+   for the same reason as the popup rule: the library's stylesheet is imported
+   after this one, and a single class would lose the cascade. */
+.maplibregl-map .maplibregl-ctrl-attrib.maplibregl-compact,
+.maplibregl-map .maplibregl-ctrl-attrib.maplibregl-compact-show {
+  background: var(--glass);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  backdrop-filter: blur(28px) saturate(180%);
+  border-radius: 12px;
+  margin: 0 12px 12px 0;
+  color: var(--ink-secondary);
+  box-shadow: var(--shadow-float);
+}
+
+.maplibregl-map .maplibregl-ctrl-attrib a {
+  color: inherit;
+}
+
+:root[data-theme='dark'] .maplibregl-ctrl-attrib-button {
+  filter: invert(1);
+}
+
+.sheet-body .sheet-empty {
+  padding: 12px 0;
+}
+
+/* Phone: the card becomes a bottom sheet that rests at three heights. */
+@media (max-width: 720px) {
+  .panel {
+    top: auto;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    width: auto;
+    max-height: none;
+    height: 132px;
+    border-radius: 20px 20px 0 0;
+    overflow: hidden;
+    transition: height 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .panel[data-snap='half'] {
+    height: 50vh;
+    height: 50dvh;
+  }
+
+  .panel[data-snap='full'] {
+    height: 90vh;
+    height: 90dvh;
+  }
+
+  .panel.dragging {
+    transition: none;
+  }
+
+  /* Above the round buttons, so a full-height sheet is not crossed by them. */
+  .panel {
+    z-index: 5;
+  }
+
+  .panel-grip {
+    display: flex;
+    flex: none;
+    justify-content: center;
+    padding: 8px 0 2px;
+    touch-action: none;
+    cursor: grab;
+  }
+
+  .panel-grip span {
+    width: 36px;
+    height: 5px;
+    border-radius: 3px;
+    background: rgba(120, 120, 128, 0.45);
+  }
+
+  .panel-head {
+    padding-top: 4px;
+  }
+
+  .panel-body {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  /* In a sheet the results list sits in the flow rather than floating off the
+     bottom edge of the screen. */
+  .search-results {
+    position: static;
+    margin-top: 8px;
+    max-height: none;
+    box-shadow: none;
+    background: transparent;
+  }
+
+  .zoom-controls {
+    display: none;
+  }
+
+  .map-status {
+    bottom: auto;
+    top: 12px;
+    max-width: calc(100% - 72px);
+  }
+
+  .maplibregl-ctrl-attrib.maplibregl-compact {
+    margin-bottom: 140px;
   }
 }

@@ -38,54 +38,56 @@ function Shell() {
 
   return (
     <div className="app">
-      <nav className="appbar">
-        <div className="brand">
-          <span className="brand-mark" aria-hidden="true" />
-          <strong>OnTime SD</strong>
-          <span className="brand-sub">San Diego transit, with the optimism removed</span>
-        </div>
-        <div className="appbar-actions">
-          <div className="tabs" role="tablist">
-            <button
-              role="tab"
-              aria-selected={tab === 'map'}
-              className={tab === 'map' ? 'tab active' : 'tab'}
-              onClick={() => setTab('map')}
-            >
-              Map
+      {tab === 'map' ? null : (
+        <nav className="appbar">
+          <div className="brand">
+            <span className="brand-mark" aria-hidden="true" />
+            <strong>OnTime SD</strong>
+            <span className="brand-sub">San Diego transit, with the optimism removed</span>
+          </div>
+          <div className="appbar-actions">
+            <div className="tabs" role="tablist">
+              <button
+                role="tab"
+                aria-selected={false}
+                className="tab"
+                onClick={() => setTab('map')}
+              >
+                Map
+              </button>
+              <button
+                role="tab"
+                aria-selected={tab === 'drive'}
+                className={tab === 'drive' ? 'tab active' : 'tab'}
+                onClick={() => setTab('drive')}
+              >
+                Drive
+              </button>
+              <button
+                role="tab"
+                aria-selected={tab === 'analysis'}
+                className={tab === 'analysis' ? 'tab active' : 'tab'}
+                onClick={() => setTab('analysis')}
+              >
+                How accurate is this?
+              </button>
+            </div>
+            <button className="toggle" onClick={toggleTheme}>
+              {theme === 'dark' ? 'Light' : 'Dark'}
             </button>
             <button
-              role="tab"
-              aria-selected={tab === 'drive'}
-              className={tab === 'drive' ? 'tab active' : 'tab'}
-              onClick={() => setTab('drive')}
+              className={modified ? 'toggle modified' : 'toggle'}
+              onClick={() => setSettingsOpen(true)}
+              aria-label="Settings"
             >
-              Drive
-            </button>
-            <button
-              role="tab"
-              aria-selected={tab === 'analysis'}
-              className={tab === 'analysis' ? 'tab active' : 'tab'}
-              onClick={() => setTab('analysis')}
-            >
-              How accurate is this?
+              <span aria-hidden="true">&#9881;</span> Settings
+              {modified ? <span className="modified-dot" aria-hidden="true" /> : null}
             </button>
           </div>
-          <button className="toggle" onClick={toggleTheme}>
-            {theme === 'dark' ? 'Light' : 'Dark'}
-          </button>
-          <button
-            className={modified ? 'toggle modified' : 'toggle'}
-            onClick={() => setSettingsOpen(true)}
-            aria-label="Settings"
-          >
-            <span aria-hidden="true">&#9881;</span> Settings
-            {modified ? <span className="modified-dot" aria-hidden="true" /> : null}
-          </button>
-        </div>
-      </nav>
+        </nav>
+      )}
 
-      {modified ? (
+      {modified && tab !== 'map' ? (
         <div className="modified-banner">
           Settings have been changed from the project defaults, so these are not the figures
           the write-up quotes.{' '}
@@ -97,7 +99,14 @@ function Shell() {
       ) : null}
 
       {tab === 'map' ? (
-        <MapApp onShowEvidence={() => setTab('analysis')} />
+        <MapApp
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onShowEvidence={() => setTab('analysis')}
+          onShowDrive={() => setTab('drive')}
+          onOpenSettings={() => setSettingsOpen(true)}
+          modified={modified}
+        />
       ) : tab === 'drive' ? (
         <Drive />
       ) : (

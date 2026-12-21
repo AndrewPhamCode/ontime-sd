@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api,
   type Place,
@@ -8,7 +8,16 @@ import {
 } from '../api/client';
 import { useApi } from '../lib/useApi';
 import { useVehicles } from '../lib/useVehicles';
-import { MapView, PLACES, type MapMarker, type MapPlace } from '../map/MapView';
+import { GlassButton, Icons, MapMenu, type MenuItem } from '../map/MapControls';
+import {
+  MapView,
+  PLACES,
+  type MapHandle,
+  type MapMarker,
+  type MapPlace,
+  type MapTheme,
+} from '../map/MapView';
+import { Panel, type Snap } from '../panels/Panel';
 import { useSettings } from '../settings/SettingsContext';
 import { PLACE_KEYS } from '../settings/settings';
 import { StopArrivals } from '../panels/StopArrivals';
@@ -17,8 +26,27 @@ import { TripPlanner, type PickTarget } from '../panels/TripPlanner';
 
 type Tab = 'arrivals' | 'plan';
 
-/** The app. Map first, arrivals beside it on desktop and underneath on a phone. */
-export function MapApp({ onShowEvidence }: { onShowEvidence: () => void }) {
+interface Props {
+  theme: MapTheme;
+  onToggleTheme: () => void;
+  onShowEvidence: () => void;
+  onShowDrive: () => void;
+  onOpenSettings: () => void;
+  /** Any setting moved off the project default, so the map says so. */
+  modified: boolean;
+}
+
+/** The app. A full-bleed map with Apple Maps style floating controls: a search
+ *  card (a bottom sheet on a phone), round buttons, and a tilt toggle that turns
+ *  on the 3D buses. */
+export function MapApp({
+  theme,
+  onToggleTheme,
+  onShowEvidence,
+  onShowDrive,
+  onOpenSettings,
+  modified,
+}: Props) {
   const { settings, set } = useSettings();
   // The place buttons and the settings default are the same control, so the map
   // opens where the setting says and the buttons move the setting.
@@ -28,6 +56,11 @@ export function MapApp({ onShowEvidence }: { onShowEvidence: () => void }) {
   );
   const [selected, setSelected] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>('arrivals');
+  const [snap, setSnap] = useState<Snap>('peek');
+  const [pitched, setPitched] = useState(false);
+  const [here, setHere] = useState<[number, number] | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const mapHandle = useRef<MapHandle | null>(null);
 
   // Trip state lives here rather than in the planner because the map sets it too:
   // a tap in pick mode is a start or a destination.
@@ -43,12 +76,35 @@ export function MapApp({ onShowEvidence }: { onShowEvidence: () => void }) {
   const onSelect = useCallback((stopId: string) => {
     setSelected(stopId);
     setTab('arrivals');
+    setSnap('half');
   }, []);
   const onPick = useCallback((stop: StopSearchResult) => {
     setSelected(stop.stop_id);
     setTab('arrivals');
+    setSnap('half');
     setFlyTo({ center: [stop.lon, stop.lat], zoom: 15.5 });
   }, []);
+
+  const locate = useCallback(() => {
+    if (!navigator.geolocation) {
+      setNotice('Location is not available in this browser.');
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        const point: [number, number] = [
+          position.coords.longitude,
+          position.coords.latitude,
+        ];
+        setHere(point);
+        setFlyTo({ center: point, zoom: 15.5 });
+      },
+      () => setNotice('Could not get your location. Check the browser permission.'),
+      { timeout: 8000 },
+    );
+  }, []);
+  // A notice is a passing message, not state to manage: it clears itself.
+  useAutoClear(notice, () => setNotice(null));
 
   const planning = tab === 'plan';
   const onMapClick = useMemo(() => {
@@ -90,66 +146,78 @@ export function MapApp({ onShowEvidence }: { onShowEvidence: () => void }) {
     return out;
   }, [planning, from, to, chosen]);
 
+  const menu: MenuItem[] = [
+    {
+      key: 'map',
+      label: 'Map',
+      icon: Icons.locate,
+      onSelect: () => undefined,
+      current: true,
+    },
+    { key: 'drive', label: 'Drive a trip', icon: Icons.steering, onSelect: onShowDrive },
+    {
+      key: 'accuracy',
+      label: 'How accurate is this?',
+      icon: Icons.chart,
+      onSelect: onShowEvidence,
+    },
+    {
+      key: 'theme',
+      label: theme === 'dark' ? 'Light appearance' : 'Dark appearance',
+      icon: theme === 'dark' ? Icons.sun : Icons.moon,
+      onSelect: onToggleTheme,
+    },
+    {
+      key: 'settings',
+      label: 'Settings',
+      icon: Icons.gear,
+      onSelect: onOpenSettings,
+      badge: modified,
+    },
+  ];
+
   return (
-    <div className="app-stage">
-      <div className="map-stage">
-        <MapView
-          stops={stops.data ?? []}
-          vehicles={vehicles.vehicles}
-          selected={selected}
-          onSelect={onSelect}
-          place={place}
-          flyTo={flyTo}
-          showVehicles={settings.showVehicles}
-          showStopLabels={settings.showStopLabels}
-          onMapClick={onMapClick}
-          markers={markers}
-        />
+    <div className="map-stage">
+      <MapView
+        ref={mapHandle}
+        stops={stops.data ?? []}
+        vehicles={vehicles.vehicles}
+        selected={selected}
+        onSelect={onSelect}
+        place={place}
+        flyTo={flyTo}
+        showVehicles={settings.showVehicles}
+        showStopLabels={settings.showStopLabels}
+        onMapClick={onMapClick}
+        markers={markers}
+        theme={theme}
+        pitched={pitched}
+        userLocation={here}
+      />
 
-        <div className="map-overlay">
-          <StopSearch onPick={onPick} />
-          <div className="place-buttons">
-            {PLACE_KEYS.map((key) => (
-              <button
-                key={key}
-                className="toggle"
-                onClick={() => set('place', key)}
-                style={{
-                  fontWeight: place.label === PLACES[key]!.label ? 600 : 400,
-                  borderColor:
-                    place.label === PLACES[key]!.label
-                      ? 'var(--series-lgbm)'
-                      : 'var(--border)',
-                }}
-              >
-                {PLACES[key]!.label}
-              </button>
-            ))}
+      <Panel
+        snap={snap}
+        onSnap={setSnap}
+        header={
+          // Focusing the search on a phone opens the sheet fully, so the results
+          // list has room instead of hanging off the bottom of the screen.
+          <div onFocusCapture={() => setSnap('full')}>
+            <StopSearch onPick={onPick} placeholder="Search stops" />
+            <div className="chips" role="group" aria-label="Jump to">
+              {PLACE_KEYS.map((key) => (
+                <button
+                  key={key}
+                  className={place.label === PLACES[key]!.label ? 'chip on' : 'chip'}
+                  onClick={() => set('place', key)}
+                >
+                  {PLACES[key]!.label}
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
-
-        <div className="map-legend">
-          <span>
-            <i className="dot stop" /> stop
-          </span>
-          <span>
-            <i className="dot bus" /> bus
-          </span>
-          <span>
-            <i className="dot trolley" /> trolley
-          </span>
-          <span className="muted">
-            {settings.showVehicles
-              ? `${vehicles.vehicles.length} vehicles live`
-              : 'vehicles hidden'}
-            {settings.refreshMs === 0 && settings.showVehicles ? ' · not refreshing' : ''}
-            {vehicles.error ? ' · feed unavailable' : ''}
-          </span>
-        </div>
-      </div>
-
-      <aside className="sheet">
-        <div className="sheet-tabs" role="tablist">
+        }
+      >
+        <div className="segmented" role="tablist">
           {(
             [
               ['arrivals', 'Stop arrivals'],
@@ -164,6 +232,7 @@ export function MapApp({ onShowEvidence }: { onShowEvidence: () => void }) {
               onClick={() => {
                 setTab(key);
                 setPick(null);
+                if (snap === 'peek') setSnap('half');
               }}
             >
               {label}
@@ -182,9 +251,70 @@ export function MapApp({ onShowEvidence }: { onShowEvidence: () => void }) {
             onChosen={setChosen}
           />
         ) : (
-          <StopArrivals stopId={selected} onShowEvidence={onShowEvidence} />
+          <StopArrivals
+            stopId={selected}
+            onShowEvidence={onShowEvidence}
+            onClose={() => {
+              setSelected(null);
+              setSnap('peek');
+            }}
+          />
         )}
-      </aside>
+      </Panel>
+
+      <div className="map-controls">
+        <MapMenu items={menu} modified={modified} />
+        <div className="glass-group">
+          <GlassButton
+            label={pitched ? 'Flat map' : '3D view'}
+            pressed={pitched}
+            onClick={() => setPitched((value) => !value)}
+          >
+            {Icons.cube}
+          </GlassButton>
+          <GlassButton label="Show my location" onClick={locate}>
+            {Icons.locate}
+          </GlassButton>
+        </div>
+      </div>
+
+      <div className="zoom-controls glass-group">
+        <GlassButton label="Zoom in" onClick={() => mapHandle.current?.zoomIn()}>
+          {Icons.plus}
+        </GlassButton>
+        <GlassButton label="Zoom out" onClick={() => mapHandle.current?.zoomOut()}>
+          {Icons.minus}
+        </GlassButton>
+      </div>
+
+      <div className="map-status">
+        {modified ? (
+          <button className="status-pill warn" onClick={onOpenSettings}>
+            Settings changed from the project defaults
+          </button>
+        ) : null}
+        <span className="status-pill" role="status">
+          {settings.showVehicles
+            ? `${vehicles.vehicles.length} vehicles live`
+            : 'Vehicles hidden'}
+          {settings.refreshMs === 0 && settings.showVehicles ? ' · not refreshing' : ''}
+          {vehicles.error ? ' · feed unavailable' : ''}
+        </span>
+        {notice ? (
+          <span className="status-pill" role="alert">
+            {notice}
+          </span>
+        ) : null}
+      </div>
     </div>
   );
+}
+
+/** Run `clear` a few seconds after `value` becomes non-null. */
+function useAutoClear(value: string | null, clear: () => void) {
+  useEffect(() => {
+    if (value === null) return;
+    const timer = setTimeout(clear, 4000);
+    return () => clearTimeout(timer);
+  }, [value, clear]);
 }
