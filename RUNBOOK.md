@@ -202,32 +202,9 @@ genuinely needed, one delete does it and the cascade takes the rest:
 delete from feed_versions where feed_version = '<sha256>';
 ```
 
-## When the MTS API key arrives
+## Rotating or replacing the MTS API key
 
-This is the one planned change to make immediately, because a design assumption
-depends on it.
-
-1. Put the key in `.env` as `MTS_API_KEY` and set
-   `MTS_FEED_BASE_URL=https://realtime.sdmts.com/api/api/gtfs_realtime`.
-2. Before anything else, fetch both feeds as `.pbtext` and read them:
-   ```
-   curl -sS "https://realtime.sdmts.com/api/api/gtfs_realtime/trip-updates-for-agency/MTS.pbtext?key=$MTS_API_KEY" | head -80
-   ```
-3. Check whether trip updates carry a `stop_time_update` per upcoming stop with
-   absolute arrival times, or a single entry with only a `delay`. CLAUDE.md
-   records this as an unverified assumption and Phase 4 depends on the answer.
-   The collector already handles both shapes, per ADR-0019, so collection is not
-   blocked either way, but record which one is real and delete the dead branch.
-4. Watch `poll_log` for the `no_stop_sequence` drop counter in the logs. If the
-   real feed identifies stops by `stop_id` without a sequence, predictions are
-   being dropped and Phase 2 becomes a hard prerequisite for Phase 4 rather than
-   just a useful step.
-5. Restart the collector: `make service-install` reinstalls and restarts both
-   agents.
-6. Make sure a schedule is loaded before relying on Phase 3 or 4:
-   `make schedule` should say `current`.
-
-Never commit the key. It belongs only in `.env`, which is gitignored.
+The key has arrived and the real feed has been measured (ADR-0033, ADR-0034). To change it: put the new key in `.env` as `MTS_API_KEY`, then `make service-install` reinstalls and restarts both agents. Never commit the key.
 
 ## Things that are deliberately not alerts
 
