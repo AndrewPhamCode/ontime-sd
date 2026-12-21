@@ -71,6 +71,42 @@ All of that is quantified in [DESIGN.md](DESIGN.md) ADR-0037 rather than hidden.
 Being specific about what is unproven matters more here than a good demo. A
 prediction system that cannot state its error honestly is not a prediction system.
 
+### A bug found from a replay, and what fixing it did
+
+A replay of route 235 showed us off by exactly 5.00 minutes while MTS was off by
+1.43. The bus had reached its first stop 39 minutes early and waited out its
+layover, and the model read that as a bus running far ahead of schedule. The fix
+holds a bus at its first stop until its scheduled time, using only the published
+schedule (ADR-0059). One run per week, no tuning, MAE in seconds, same rows:
+
+| Test week | Horizon | Before | After | MTS |
+| --- | --- | --- | --- | --- |
+| Nov 9 to 15 | 20 min | 119 | **109.4** | 131.9 |
+| Nov 16 to 22 | 20 min | 119 | **109.2** | 130.5 |
+| Nov 30 to Dec 6 | 20 min | 123.6 | **116.5** | not recomputed |
+
+It is a 7 to 10 second gain at 20 minutes, 2 to 3 seconds at 10, about 1 at 5, and
+nothing at 1 minute. The "before" column is kept as the baseline. The fix did not
+touch the rows where the model predicts "arriving now": about 10% of predictions at
+one minute are still pinned there, and that is the next thing to investigate.
+
+### More history helps, a little
+
+The weekly model now trains on everything collected, with older days counting for
+less (half-life 28 days, capped at 10 million training rows), instead of only the
+7 days before the test week (ADR-0061). The rule was written down before the test.
+MAE in seconds, 7 day baseline then expanding, same rows:
+
+| Test week | 5 min | 10 min | 20 min |
+| --- | --- | --- | --- |
+| Nov 9 to 15 | 59.5, **58.6** | 80.4, **79.0** | 109.4, **107.4** |
+| Nov 16 to 22 | 61.0, **60.4** | 81.6, **80.3** | 109.2, **107.4** |
+| Nov 23 to 29 | 58.8, **57.7** | 78.3, **76.4** | 104.9, **101.4** |
+
+Lower in all 12 cells, but small, and it grows with the history behind the week
+(3.5 seconds at 20 minutes in the last week). Three weeks cannot say what months of
+history do. The 7 day numbers are kept as the baseline.
+
 ## Status
 
 | Phase | State | Needs the API key |
@@ -187,10 +223,6 @@ Stated plainly because they affect how far the results can be trusted:
 - **All data collected before the key arrived is synthetic.** It proves the
   pipeline works and is worthless as training data, so it is deleted before real
   collection starts rather than mixed in.
-- **The trip update format needs confirming against the real feed.** The feed is
-  served by OneBusAway, which may report a single delay rather than per stop
-  arrival times. The collector handles both shapes, so collection is not blocked
-  either way, but Phase 4's lookup depends on which one is real.
 - **Service day inference is approximate** when the feed omits `start_date`, which
   is wrong for a trip observed after midnight. Phase 2 provides what is needed to
   fix this; the fix is deferred to Phase 3.
@@ -200,15 +232,15 @@ Stated plainly because they affect how far the results can be trusted:
 Python 3.11+, `httpx`, `asyncpg` with raw SQL and no ORM, `gtfs-realtime-bindings`,
 `pytest`. Postgres 16, working on plain Postgres with no required extensions.
 Docker Compose for local development, GitHub Actions for CI. FastAPI, React with
-MapLibre, and LightGBM arrive in later phases.
+MapLibre, and LightGBM are in use.
 
 ## Documentation
 
-- **[DESIGN.md](DESIGN.md)** records all 32 architectural decisions, each with its
+- **[DESIGN.md](DESIGN.md)** records the architectural decisions, each with its
   reasoning, the alternatives that were rejected, and what breaks at scale. Start
   here to understand why anything is the way it is.
 - **[RUNBOOK.md](RUNBOOK.md)** covers what to do when something breaks, what is
-  deliberately not an alert, and the steps to take the day the API key arrives.
+  deliberately not an alert, and how to deploy to AWS.
 - **[CLAUDE.md](CLAUDE.md)** is the project charter and working rules.
 
 Data from [San Diego MTS](https://www.sdmts.com/business-center/app-developers/terms-and-conditions).
