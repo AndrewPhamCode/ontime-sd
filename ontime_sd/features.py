@@ -40,6 +40,12 @@ FEATURE_NAMES = (
     "stops_ahead",
     "scheduled_remaining_seconds",
     "anchor_delay_seconds",
+    # Terminal hold (ADR-0059): how many seconds early the bus reached the first
+    # stop of its trip, and whether the anchor is that first stop. A bus cannot
+    # start a trip before its scheduled departure, so an early arrival there is
+    # layover, not a bus running ahead of schedule.
+    "anchor_hold_seconds",
+    "anchor_is_first_stop",
     "segment_sum_seconds",
     "hour_bin",
     "is_weekend",
@@ -99,6 +105,9 @@ class Context:
     # production queries always supply it.
     anchor_known_at: datetime | None = None
     route_id: str | None = None
+    # True when the anchor is the first stop of its trip in the schedule. Defaulted
+    # so a test can build a context without it.
+    anchor_is_first_stop: bool = False
     # Present for evaluation rows, absent for training rows.
     horizon_minutes: int | None = None
     actual_arrived_at: datetime | None = None
@@ -127,7 +136,7 @@ class Context:
 
     @property
     def minute_of_day(self) -> int:
-        local = self.anchor_arrived_at.astimezone(SERVICE_TZ)
+        local = self.effective_anchor_at.astimezone(SERVICE_TZ)
         return local.hour * 60 + local.minute
 
     @property
@@ -146,11 +155,42 @@ class Context:
         return (observed_local - scheduled).total_seconds() - self.anchor_scheduled_seconds
 
     @property
+    def anchor_hold_seconds(self) -> float:
+        """Seconds the bus must wait at its first stop before it may depart.
+
+        Zero unless the anchor is the first stop AND the bus got there before its
+        scheduled time. Known at prediction time: it needs only the anchor's
+        observed arrival and the published schedule, never MTS's prediction.
+
+        The failure this fixes: route 235 reached its terminal 39 minutes early and
+        sat there. The model read that as a bus running 39 minutes ahead, predicted
+        the next stop a few minutes after the arrival, which was already in the
+        past, and the clamp pinned every horizon to "arriving now". See ADR-0059.
+        """
+        if not self.anchor_is_first_stop:
+            return 0.0
+        return max(0.0, -self.anchor_delay_seconds)
+
+    @property
+    def effective_anchor_at(self) -> datetime:
+        """The anchor instant with the terminal hold applied.
+
+        The earliest the bus could actually have left. Equal to anchor_arrived_at
+        everywhere except an early arrival at a first stop.
+        """
+        return self.anchor_arrived_at + timedelta(seconds=self.anchor_hold_seconds)
+
+    @property
     def label_seconds(self) -> float | None:
-        """Actual travel time from the anchor to the target. The training label."""
+        """Actual travel time from the effective anchor to the target. The training label.
+
+        Measured from the effective anchor so a layover is not learned as travel
+        time: a 47 minute label for a 9 minute scheduled segment teaches nothing
+        about driving.
+        """
         if self.actual_arrived_at is None:
             return None
-        return (self.actual_arrived_at - self.anchor_arrived_at).total_seconds()
+        return (self.actual_arrived_at - self.effective_anchor_at).total_seconds()
 
 
 # Training rows: every (anchor, target) pair within a trip where both arrivals were
@@ -171,6 +211,11 @@ select
     a.arrived_at                                     as anchor_arrived_at,
     sa.arrival_seconds                               as anchor_scheduled_seconds,
     sb.arrival_seconds                               as target_scheduled_seconds,
+    not exists (
+        select 1 from stop_times x
+        where x.feed_version = sa.feed_version and x.trip_id = sa.trip_id
+          and x.stop_sequence < sa.stop_sequence
+    ) as anchor_is_first_stop,
     ((extract(epoch from (a.arrived_at at time zone 'America/Los_Angeles')
               - a.start_date::timestamp) / 3600)::int) as hour_bin,
     extract(isodow from a.start_date) in (6, 7)      as is_weekend,
@@ -213,6 +258,76 @@ where a.start_date between $1 and $2
       )
 """
 
+# The same query with a per-day keep rate, for the expanding window (ADR-0061).
+#
+# A long history is too many rows to hold, so older days are thinned instead of
+# dropped. $7 and $8 are parallel arrays: a day and its keep threshold out of
+# 1,000,000. Hash based, like the far pair sample, so a rerun reproduces the same
+# rows. The salt keeps this choice independent of the far pair choice, which
+# hashes nearly the same string.
+_TRAINING_SQL_SAMPLED = _TRAINING_SQL.replace(
+    "from arrivals a\njoin arrivals b",
+    "from arrivals a\n"
+    "join unnest($7::date[], $8::int[]) as keep(d, thr) on keep.d = a.start_date\n"
+    "join arrivals b",
+    1,
+).replace(
+    "where a.start_date between $1 and $2\n",
+    "where a.start_date between $1 and $2\n"
+    "  and mod(abs(hashtext('keep:' || a.trip_id || ':' || a.stop_sequence\n"
+    "                       || ':' || a.start_date::text)), 1000000) < keep.thr\n",
+    1,
+)
+
+# Row count per day of the UNSAMPLED query, to size the sample. Counted in the
+# database so nothing is held in Python.
+_TRAINING_COUNT_SQL = "select start_date, count(*) as n from (" + _TRAINING_SQL + ") t group by 1"
+
+HASH_SCALE = 1_000_000
+
+
+def keep_thresholds(
+    day_counts: dict[date, int],
+    last_day: date,
+    half_life_days: float,
+    budget_rows: int,
+) -> dict[date, int]:
+    """Per day keep threshold (out of HASH_SCALE) for an exponentially decayed sample.
+
+    A day `a` days before `last_day` is kept with probability `s * 0.5 ** (a /
+    half_life_days)`, capped at 1, where the single scale `s` is solved so the
+    expected number of rows is `budget_rows`. Keeping a row with probability equal
+    to its weight is the same, in expectation, as training on all rows with that
+    weight, and it is the only version that fits in memory.
+
+    If everything fits inside the budget nothing is thinned: every day keeps all
+    its rows. The decay only does work when there is more history than budget.
+
+    Depends only on row counts and dates. It never sees a label or a result, so
+    the sample cannot be steered toward a better test score.
+    """
+    total = sum(day_counts.values())
+    if total <= budget_rows:
+        return {d: HASH_SCALE for d in day_counts}
+
+    def weight(day: date) -> float:
+        return 0.5 ** ((last_day - day).days / half_life_days)
+
+    def expected(scale: float) -> float:
+        return sum(n * min(1.0, scale * weight(d)) for d, n in day_counts.items())
+
+    lo, hi = 0.0, 1.0
+    while expected(hi) < budget_rows:
+        hi *= 2.0
+    for _ in range(60):
+        mid = (lo + hi) / 2.0
+        if expected(mid) < budget_rows:
+            lo = mid
+        else:
+            hi = mid
+    return {d: round(min(1.0, hi * weight(d)) * HASH_SCALE) for d in day_counts}
+
+
 # Evaluation rows: for every (arrival, horizon) pair MTS was scored on, the anchor
 # as of that cutoff. Scoring the same population is what makes the head-to-head
 # airtight.
@@ -228,6 +343,11 @@ select
     anchor.known_at                                  as anchor_known_at,
     sa.arrival_seconds                               as anchor_scheduled_seconds,
     sb.arrival_seconds                               as target_scheduled_seconds,
+    not exists (
+        select 1 from stop_times x
+        where x.feed_version = sa.feed_version and x.trip_id = sa.trip_id
+          and x.stop_sequence < sa.stop_sequence
+    ) as anchor_is_first_stop,
     ((extract(epoch from (anchor.arrived_at at time zone 'America/Los_Angeles')
               - pe.start_date::timestamp) / 3600)::int) as hour_bin,
     extract(isodow from pe.start_date) in (6, 7)     as is_weekend,
@@ -291,6 +411,7 @@ def _to_context(row: asyncpg.Record) -> Context:
         actual_arrived_at=row["actual_arrived_at"],
         ping_gap_seconds=row["ping_gap_seconds"],
         route_id=row["route_id"],
+        anchor_is_first_stop=row["anchor_is_first_stop"],
     )
 
 
@@ -303,9 +424,11 @@ async def load_training_contexts(
     max_stops_ahead: int = MAX_STOPS_AHEAD,
     near_pair_limit: int = NEAR_PAIR_LIMIT,
     far_pair_sample_pct: int = FAR_PAIR_SAMPLE_PCT,
+    half_life_days: float | None = None,
+    budget_rows: int | None = None,
 ) -> list[Context]:
-    rows = await conn.fetch(
-        _TRAINING_SQL,
+    """Training contexts. With `budget_rows` set, older days are thinned (ADR-0061)."""
+    args = (
         first_day,
         last_day,
         max_endpoint_ping_gap,
@@ -313,6 +436,16 @@ async def load_training_contexts(
         near_pair_limit,
         far_pair_sample_pct,
     )
+    if budget_rows is None:
+        rows = await conn.fetch(_TRAINING_SQL, *args)
+        return [_to_context(row) for row in rows]
+
+    if half_life_days is None:
+        raise ValueError("budget_rows needs half_life_days")
+    counts = {r["start_date"]: r["n"] for r in await conn.fetch(_TRAINING_COUNT_SQL, *args)}
+    thresholds = keep_thresholds(counts, last_day, half_life_days, budget_rows)
+    days = sorted(thresholds)
+    rows = await conn.fetch(_TRAINING_SQL_SAMPLED, *args, days, [thresholds[d] for d in days])
     return [_to_context(row) for row in rows]
 
 
@@ -404,6 +537,8 @@ def build_matrix(
             context.stops_ahead,
             context.scheduled_remaining_seconds,
             context.anchor_delay_seconds,
+            context.anchor_hold_seconds,
+            1.0 if context.anchor_is_first_stop else 0.0,
             total,
             context.hour_bin,
             1.0 if context.is_weekend else 0.0,
