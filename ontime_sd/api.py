@@ -14,6 +14,7 @@ read from the most recent `model_runs` row rather than being "all data".
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -23,6 +24,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any
 
 import asyncpg
+import httpx
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 
@@ -30,7 +32,11 @@ from ontime_sd import trip_plan as tp
 from ontime_sd.config import SERVICE_TZ, Settings
 from ontime_sd.db import create_pool
 from ontime_sd.evaluate import TIGHT_LABEL_SECONDS
-from ontime_sd.headline_summary import summarised_headline
+from ontime_sd.headline_summary import (
+    summarised_distribution,
+    summarised_headline,
+    summarised_routes,
+)
 from ontime_sd.trip_stops import CURRENT_FEED_SQL
 
 log = logging.getLogger(__name__)
@@ -39,6 +45,16 @@ log = logging.getLogger(__name__)
 # a short cache turns a 500 ms page load into an instant one without any risk of
 # showing meaningfully stale numbers.
 CACHE_TTL_SECONDS = 60.0
+
+# What the background warmer keeps fresh: the page's default views, at every horizon
+# the settings panel offers. Mirrors HORIZON_CHOICES in web/src/settings/settings.ts.
+WARM_HORIZONS: tuple[int, ...] = (1, 5, 10, 20)
+WARM_TIMEOUT_SECONDS = 5.0
+
+
+def _qs(params: dict[str, Any]) -> str:
+    return "&".join(f"{k}={v}" for k, v in params.items())
+
 
 SOURCES = ("mts", "persist_delay", "segment_mean", "lgbm")
 
@@ -110,15 +126,30 @@ class _TtlCache:
     def __init__(self, ttl: float = CACHE_TTL_SECONDS) -> None:
         self.ttl = ttl
         self._entries: dict[str, tuple[float, Any]] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def _fresh(self, key: str) -> tuple[bool, Any]:
+        hit = self._entries.get(key)
+        if hit is not None and time.monotonic() - hit[0] < self.ttl:
+            return True, hit[1]
+        return False, None
 
     async def get(self, key: str, produce: Callable[[], Any]) -> Any:
-        now = time.monotonic()
-        hit = self._entries.get(key)
-        if hit is not None and now - hit[0] < self.ttl:
-            return hit[1]
-        value = await produce()
-        self._entries[key] = (now, value)
-        return value
+        fresh, value = self._fresh(key)
+        if fresh:
+            return value
+        # One producer per key. Without the lock, every request that arrives while
+        # a slow query runs starts its own copy of it, and on a small host the copies
+        # slow each other down until all of them time out.
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            fresh, value = self._fresh(key)
+            if fresh:
+                return value
+            started = time.monotonic()
+            value = await produce()
+            self._entries[key] = (started, value)
+            return value
 
     def clear(self) -> None:
         self._entries.clear()
@@ -587,11 +618,53 @@ def create_app(settings: Settings | None = None, pool: asyncpg.Pool | None = Non
         owns_pool = state["pool"] is None
         if owns_pool:
             state["pool"] = await create_pool(resolved)
+        warmer = asyncio.create_task(_keep_warm())
         try:
             yield
         finally:
+            warmer.cancel()
+            await asyncio.gather(warmer, return_exceptions=True)
             if owns_pool and state["pool"] is not None:
                 await state["pool"].close()
+
+    async def warm_once() -> int:
+        """Request the page's default views through the app, so the cache holds them.
+
+        Goes through the real endpoints, not a copy of their queries, so the cache
+        keys are the ones a visitor produces and cannot drift from them. Each call
+        has a time limit: these views are answered from the summary in milliseconds,
+        and one that would fall back to the live scan is not worth running in the
+        background. Returns how many views were warmed.
+        """
+        defaults = {"max_ping_gap": TIGHT_LABEL_SECONDS, "time_band": "all"}
+        urls = ["/api/window", "/api/model-run", f"/api/headline?{_qs(defaults)}"]
+        for horizon in WARM_HORIZONS:
+            params = _qs({**defaults, "horizon": horizon, "compare": "lgbm"})
+            urls.append(f"/api/routes?{params}")
+            urls.append(f"/api/error-distribution?{_qs({**defaults, 'horizon': horizon})}")
+        warmed = 0
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://warm"
+        ) as client:
+            for url in urls:
+                try:
+                    response = await asyncio.wait_for(client.get(url), WARM_TIMEOUT_SECONDS)
+                    warmed += response.status_code == 200
+                except Exception:
+                    log.warning("cache warm failed", extra={"url": url})
+        return warmed
+
+    async def _keep_warm() -> None:
+        # Refresh a little before the entries expire, so a visitor never lands on a
+        # cold one. Cheap by construction: see warm_once.
+        while True:
+            try:
+                await warm_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("cache warm loop error")
+            await asyncio.sleep(cache.ttl * 0.75)
 
     app = FastAPI(
         title="OnTime SD",
@@ -609,6 +682,7 @@ def create_app(settings: Settings | None = None, pool: asyncpg.Pool | None = Non
         return state["pool"]
 
     cache: _TtlCache = state["cache"]
+    app.state.warm_once = warm_once
 
     async def _load_bias(horizon: int, max_ping_gap: int) -> dict[str, dict]:
         """Measured bias per stop-and-route and per route, in seconds.
@@ -828,6 +902,36 @@ def create_app(settings: Settings | None = None, pool: asyncpg.Pool | None = Non
 
         async def produce() -> list[RouteComparison]:
             win = await resolve_window()
+
+            # The precomputed path, as for the headline (ADR-0062). None means it
+            # cannot answer exactly, and the live query below always can.
+            cells = await summarised_routes(
+                db(),
+                win.test_from,
+                win.test_to,
+                horizon,
+                max_ping_gap,
+                min_n,
+                compare,
+                time_band,
+            )
+            if cells is not None:
+                return [
+                    RouteComparison(
+                        route_id=c.route_id,
+                        route_name=c.route_name,
+                        n=c.n,
+                        mts_mae_seconds=c.mts_mae_seconds,
+                        model_mae_seconds=c.model_mae_seconds,
+                        improvement_seconds=(
+                            c.mts_mae_seconds - c.model_mae_seconds
+                            if c.model_mae_seconds is not None
+                            else None
+                        ),
+                    )
+                    for c in cells
+                ]
+
             band_sql, band_args = time_band_clause(time_band, 7)
             # Matched population, same reasoning as the headline and ADR-0043.
             # Per route this matters more, not less: a route where the model has
@@ -908,6 +1012,16 @@ def create_app(settings: Settings | None = None, pool: asyncpg.Pool | None = Non
 
         async def produce() -> list[DistributionBucket]:
             win = await resolve_window()
+
+            summary = await summarised_distribution(
+                db(), win.test_from, win.test_to, horizon, max_ping_gap, time_band
+            )
+            if summary is not None:
+                return [
+                    DistributionBucket(source=source, upper_bound_seconds=min(bucket, 10) * 60, n=n)
+                    for source, bucket, n in summary
+                ]
+
             band_sql, band_args = time_band_clause(time_band, 5)
             rows = await db().fetch(
                 f"""
