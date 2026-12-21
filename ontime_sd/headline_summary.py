@@ -93,6 +93,31 @@ def percentile_cont(
     return low + (position - lo) * (at(hi) - low)
 
 
+async def _summary_covers(
+    pool: asyncpg.Pool, first: date, last: date, *, routes: bool = False
+) -> bool:
+    """Whether every day in the window was summarised with today's settings.
+
+    `routes` also requires the route rows, which days summarised before migration 008
+    do not have. A model run written after the summary was built means
+    prediction_errors gained rows the summary has not seen, so that is distrusted too.
+    """
+    covered = await pool.fetchval(
+        f"""
+        select count(*) from headline_summary_days
+        where start_date between $1 and $2
+          and gap_tiers = $3::int[] and error_cap = $4
+          {"and routes_refreshed_at is not null" if routes else ""}
+          and refreshed_at >= (select coalesce(max(trained_at), '-infinity') from model_runs)
+        """,
+        first,
+        last,
+        list(GAP_TIERS),
+        ERROR_CAP_SECONDS,
+    )
+    return covered == len(days_in(first, last))
+
+
 async def summarised_headline(
     pool: asyncpg.Pool,
     first: date,
@@ -110,22 +135,7 @@ async def summarised_headline(
     if max_ping_gap not in GAP_TIERS:
         return None
 
-    want = days_in(first, last)
-    covered = await pool.fetchval(
-        """
-        select count(*) from headline_summary_days
-        where start_date between $1 and $2
-          and gap_tiers = $3::int[] and error_cap = $4
-          -- A model run written after the summary was built means prediction_errors
-          -- gained rows the summary has not seen. Distrusting it is the safe side.
-          and refreshed_at >= (select coalesce(max(trained_at), '-infinity') from model_runs)
-        """,
-        first,
-        last,
-        list(GAP_TIERS),
-        ERROR_CAP_SECONDS,
-    )
-    if covered != len(want):
+    if not await _summary_covers(pool, first, last):
         return None
 
     band_sql = "" if time_band == "all" else " and time_band = $4"
@@ -181,6 +191,125 @@ async def summarised_headline(
             )
         )
     return out
+
+
+async def summarised_distribution(
+    pool: asyncpg.Pool,
+    first: date,
+    last: date,
+    horizon: int,
+    max_ping_gap: int,
+    time_band: str,
+) -> list[tuple[str, int, int]] | None:
+    """(source, bucket, n) for /api/error-distribution, or None to run the live query.
+
+    Buckets are width_bucket(abs_error, 0, 600, 10), so 1 to 10 are the minutes and
+    11 is everything from ten minutes up. The summary keeps every error up to the cap
+    exactly and the overflow bin sits above 600 anyway, so this is exact. Unlike the
+    headline it is not restricted to the matched population, as the live query is not.
+    """
+    if max_ping_gap not in GAP_TIERS or not await _summary_covers(pool, first, last):
+        return None
+
+    band_sql = "" if time_band == "all" else " and time_band = $5"
+    band_args = [] if time_band == "all" else [time_band]
+    rows = await pool.fetch(
+        f"""
+        select source,
+               case when abs_error_bin < 0 then 11
+                    else width_bucket(abs_error_bin, 0, 600, 10) end as bucket,
+               sum(n)::bigint as n
+        from headline_summary
+        where start_date between $1 and $2 and horizon_minutes = $3 and gap_tier <= $4
+              {band_sql}
+        group by 1, 2
+        order by 1, 2
+        """,
+        first,
+        last,
+        horizon,
+        max_ping_gap,
+        *band_args,
+    )
+    return [(r["source"], r["bucket"], r["n"]) for r in rows]
+
+
+@dataclass(frozen=True)
+class RouteCell:
+    route_id: str
+    route_name: str | None
+    n: int
+    mts_mae_seconds: float
+    model_mae_seconds: float | None
+
+
+async def summarised_routes(
+    pool: asyncpg.Pool,
+    first: date,
+    last: date,
+    horizon: int,
+    max_ping_gap: int,
+    min_n: int,
+    compare: str,
+    time_band: str,
+) -> list[RouteCell] | None:
+    """The per route table from route_summary, or None to run the live query.
+
+    Same matched population rule as the headline: a key counts only if every source
+    present scored it, decided before the band narrows the rows.
+    """
+    if max_ping_gap not in GAP_TIERS or not await _summary_covers(pool, first, last, routes=True):
+        return None
+
+    band_sql = "" if time_band == "all" else " and time_band = $7"
+    band_args = [] if time_band == "all" else [time_band]
+    rows = await pool.fetch(
+        f"""
+        with base as (
+            select feed_version, route_id, source, time_band, key_sources, n, sum_abs
+            from route_summary
+            where start_date between $1 and $2 and horizon_minutes = $3
+              and gap_tier <= $4
+        ),
+        present as (select count(distinct source) as sources from base),
+        scoped as (
+            select feed_version, route_id, source,
+                   sum(n) as n, sum(sum_abs) as sum_abs
+            from base
+            where key_sources = (select sources from present) {band_sql}
+            group by 1, 2, 3
+        )
+        select s.route_id,
+               max(r.route_long_name) as route_name,
+               coalesce(sum(s.n) filter (where s.source = 'mts'), 0)::bigint as n,
+               (sum(s.sum_abs) filter (where s.source = 'mts'))::float8
+                   / nullif(sum(s.n) filter (where s.source = 'mts'), 0) as mts_mae,
+               (sum(s.sum_abs) filter (where s.source = $6))::float8
+                   / nullif(sum(s.n) filter (where s.source = $6), 0) as model_mae
+        from scoped s
+        left join routes r on r.feed_version = s.feed_version and r.route_id = s.route_id
+        group by s.route_id
+        having coalesce(sum(s.n) filter (where s.source = 'mts'), 0) >= $5
+        order by mts_mae desc
+        """,
+        first,
+        last,
+        horizon,
+        max_ping_gap,
+        min_n,
+        compare,
+        *band_args,
+    )
+    return [
+        RouteCell(
+            route_id=r["route_id"],
+            route_name=r["route_name"],
+            n=r["n"],
+            mts_mae_seconds=r["mts_mae"],
+            model_mae_seconds=r["model_mae"],
+        )
+        for r in rows
+    ]
 
 
 def main() -> None:
