@@ -146,8 +146,10 @@ export function TripPlanner({
   return (
     <div className="sheet-body">
       <header className="sheet-head">
-        <h2>Plan a trip</h2>
-        <p className="sheet-sub">Direct rides only: one bus or trolley, no transfers.</p>
+        <div>
+          <h2>Plan a trip</h2>
+          <p className="sheet-sub">Direct rides only: one bus or trolley, no transfers.</p>
+        </div>
       </header>
 
       <TripField

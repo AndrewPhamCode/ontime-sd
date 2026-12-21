@@ -11,10 +11,12 @@ import { placement, type Placement } from './placement';
 
 export const VEHICLE_LAYER_ID = 'vehicle-3d';
 
-const BUS_LENGTH = 12.2;
+export const BUS_LENGTH = 12.2;
 const BUS_WIDTH = 2.55;
 const BODY_HEIGHT = 3.0;
 const TROLLEY_SECTION = 13.5;
+/** Two cars and the joint between them. */
+export const TROLLEY_LENGTH = TROLLEY_SECTION * 2 + 1.0;
 // At the chase camera's zoom a true-size bus is only ~30 px long. Drawn this much
 // larger than life so it reads on screen; it is a camera choice, not a data one.
 const VISUAL_SCALE = 2.4;
@@ -93,7 +95,7 @@ function frontFace(
     box(group, [0.35, 0.06, 0.2], [side * 0.9, frontY, 0.85], mat(0xfff6c9, 0x887f50));
 }
 
-function buildBus(): THREE.Group {
+export function buildBus(): THREE.Group {
   const g = new THREE.Group();
   const tyre = mat(0x15181d);
   carBody(
@@ -130,7 +132,7 @@ function buildBus(): THREE.Group {
   return g;
 }
 
-function buildTrolley(): THREE.Group {
+export function buildTrolley(): THREE.Group {
   const g = new THREE.Group();
   const tyre = mat(0x15181d);
   const width = 2.65;

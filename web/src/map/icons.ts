@@ -6,8 +6,8 @@
  *  on a retina display.
  */
 
-export const ICON_PIN = 'stop-pin';
-export const ICON_PIN_SELECTED = 'stop-pin-selected';
+export const ICON_PIN = 'stop-dot';
+export const ICON_PIN_SELECTED = 'stop-dot-selected';
 export const ICON_BUS = 'vehicle-bus';
 export const ICON_TROLLEY = 'vehicle-trolley';
 
@@ -32,31 +32,32 @@ function toImage(element: HTMLCanvasElement): ImageData {
   return context.getImageData(0, 0, element.width, element.height);
 }
 
-/** A teardrop pin whose point sits exactly on the stop. The hole in the middle is
- *  what separates a pin from a blob at small sizes. */
-function drawPin(fill: string, ring: string, size: number): ImageData {
-  const width = size;
-  const height = size * 1.35;
-  const [element, context] = canvas(width, height);
+/** A stop as a round marker, the way Apple Maps draws transit stops: a white disc
+ *  with a coloured ring and a small solid core. Round, so it needs no anchor
+ *  offset and stays legible at the small sizes the map zoomed out calls for. */
+function drawStop(fill: string, ring: string, size: number): ImageData {
+  const [element, context] = canvas(size, size);
+  const centre = size / 2;
 
-  const radius = width / 2;
-  const centreY = radius;
-
+  // Soft shadow first, so the disc lifts off a busy basemap.
+  context.shadowColor = 'rgba(0,0,0,0.28)';
+  context.shadowBlur = 3;
+  context.shadowOffsetY = 1;
   context.beginPath();
-  context.arc(radius, centreY, radius - 1.5, Math.PI, 0, false);
-  context.quadraticCurveTo(width - 2.5, height * 0.62, radius, height - 1);
-  context.quadraticCurveTo(2.5, height * 0.62, 1.5, centreY);
-  context.closePath();
-
-  context.fillStyle = fill;
+  context.arc(centre, centre, centre - 3, 0, Math.PI * 2);
+  context.fillStyle = ring;
   context.fill();
-  context.lineWidth = 1.5;
-  context.strokeStyle = ring;
+
+  context.shadowColor = 'transparent';
+  context.beginPath();
+  context.arc(centre, centre, centre - 3, 0, Math.PI * 2);
+  context.lineWidth = Math.max(2, size * 0.14);
+  context.strokeStyle = fill;
   context.stroke();
 
   context.beginPath();
-  context.arc(radius, centreY, radius * 0.36, 0, Math.PI * 2);
-  context.fillStyle = ring;
+  context.arc(centre, centre, size * 0.13, 0, Math.PI * 2);
+  context.fillStyle = fill;
   context.fill();
 
   return toImage(element);
@@ -130,8 +131,8 @@ export function registerIcons(
   colors: IconColors,
 ): void {
   const images: [string, ImageData][] = [
-    [ICON_PIN, drawPin(colors.stop, colors.ring, 22)],
-    [ICON_PIN_SELECTED, drawPin(colors.stopSelected, colors.ring, 30)],
+    [ICON_PIN, drawStop(colors.stop, colors.ring, 20)],
+    [ICON_PIN_SELECTED, drawStop(colors.stopSelected, colors.ring, 30)],
     [ICON_BUS, drawVehicle(colors.bus, 'rgba(255,255,255,0.85)', false)],
     [ICON_TROLLEY, drawVehicle(colors.trolley, 'rgba(255,255,255,0.85)', true)],
   ];

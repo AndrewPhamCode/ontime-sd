@@ -20,9 +20,11 @@ import { weakenedBy } from '../settings/settings';
 export function StopArrivals({
   stopId,
   onShowEvidence,
+  onClose,
 }: {
   stopId: string | null;
   onShowEvidence: () => void;
+  onClose?: () => void;
 }) {
   const [data, setData] = useState<StopUpcoming | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -91,8 +93,15 @@ export function StopArrivals({
   return (
     <div className="sheet-body">
       <header className="sheet-head">
-        <h2>{data.stop_name ?? data.stop_id}</h2>
-        <p className="sheet-sub">Stop {data.stop_id}</p>
+        <div>
+          <h2>{data.stop_name ?? data.stop_id}</h2>
+          <p className="sheet-sub">Stop {data.stop_id}</p>
+        </div>
+        {onClose ? (
+          <button className="sheet-close" onClick={onClose} aria-label="Close stop">
+            &times;
+          </button>
+        ) : null}
       </header>
 
       {thin.length > 0 ? (
