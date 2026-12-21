@@ -18,6 +18,7 @@ import pytest
 import pytest_asyncio
 
 from ontime_sd.api import TIME_BANDS, create_app
+from ontime_sd.serving_tables import refresh_serving_tables
 from tests.conftest import make_settings
 
 DAY_TRAIN = date(2026, 10, 1)
@@ -36,6 +37,10 @@ async def clean(db_pool: asyncpg.Pool) -> AsyncIterator[None]:
         "stops",
         "poll_log",
         "vehicle_positions",
+        "stop_route_bias",
+        "route_bias",
+        "route_early_tail",
+        "replay_candidates",
         "feed_versions",
     )
 
@@ -411,6 +416,7 @@ async def test_upcoming_applies_the_measured_bias(
         due,
     )
 
+    await refresh_serving_tables(db_pool)
     body = (await client.get("/api/stops/stop-A/upcoming")).json()
     arrival = body["arrivals"][0]
 

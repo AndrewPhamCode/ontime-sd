@@ -187,8 +187,8 @@ async def test_warming_fills_the_cache_for_the_default_views(db_pool: asyncpg.Po
     await refresh_headline_summary(db_pool, days_in(FIRST, LAST))
     app = create_app(make_settings(), pool=db_pool)
 
-    # window, model-run, headline, then routes and distribution at four horizons.
-    assert await app.state.warm_once() == 3 + 2 * 4
+    # window, model-run, replay, headline, then routes and distribution at 4 horizons.
+    assert await app.state.warm_once() == 4 + 2 * 4
 
     # Now nothing but the cache can answer.
     await db_pool.execute("truncate prediction_errors, headline_summary, route_summary")

@@ -58,11 +58,9 @@ HEAVY_TTL_SECONDS = 1800.0
 # How often the warmer looks at them. Cheap: a refresh starts only for a stale one.
 HEAVY_CHECK_SECONDS = 300.0
 
-# What the page opens with: the stop list at the size the map asks for, and the replay
-# list at the endpoint's own defaults. Mirror the UI call in web/src/api/client.ts.
+# What the page opens with: the stop list at the size the map asks for. Mirrors the UI
+# call in web/src/api/client.ts.
 STOPS_DEFAULT_LIMIT = 1500
-REPLAY_DEFAULT_LIMIT = 30
-REPLAY_DEFAULT_MIN_STOPS = 10
 
 
 def _model_list_codec(model: type[BaseModel]) -> Codec:
@@ -74,23 +72,6 @@ def _model_list_codec(model: type[BaseModel]) -> Codec:
 
 def _model_codec(model: type[BaseModel]) -> Codec:
     return Codec(encode=lambda m: m.model_dump(mode="json"), decode=lambda raw: model(**raw))
-
-
-# JSON has no tuple keys, so the bias tables travel as lists of rows.
-_BIAS_CODEC = Codec(
-    encode=lambda b: {
-        "stop_route": [[s, r, n, v] for (s, r), (n, v) in b["stop_route"].items()],
-        "route": [[r, n, v] for r, (n, v) in b["route"].items()],
-    },
-    decode=lambda raw: {
-        "stop_route": {(s, r): (n, v) for s, r, n, v in raw["stop_route"]},
-        "route": {r: (n, v) for r, n, v in raw["route"]},
-    },
-)
-_EARLY_TAIL_CODEC = Codec(
-    encode=lambda t: {r: list(v) for r, v in t.items()},
-    decode=lambda raw: {r: tuple(v) for r, v in raw.items()},
-)
 
 
 def _qs(params: dict[str, Any]) -> str:
@@ -693,7 +674,12 @@ def create_app(
         background. Returns how many views were warmed.
         """
         defaults = {"max_ping_gap": TIGHT_LABEL_SECONDS, "time_band": "all"}
-        urls = ["/api/window", "/api/model-run", f"/api/headline?{_qs(defaults)}"]
+        urls = [
+            "/api/window",
+            "/api/model-run",
+            "/api/replay/trips",
+            f"/api/headline?{_qs(defaults)}",
+        ]
         for horizon in WARM_HORIZONS:
             params = _qs({**defaults, "horizon": horizon, "compare": "lgbm"})
             urls.append(f"/api/routes?{params}")
@@ -720,22 +706,7 @@ def create_app(
         """
         views = [
             (f"stops:{STOPS_DEFAULT_LIMIT}", _load_stops_default, _model_list_codec(Stop)),
-            (
-                f"bias:{BIAS_HORIZON_MINUTES}:{TIGHT_LABEL_SECONDS}",
-                lambda: _load_bias(BIAS_HORIZON_MINUTES, TIGHT_LABEL_SECONDS),
-                _BIAS_CODEC,
-            ),
-            (
-                f"early_tail:{BIAS_HORIZON_MINUTES}:{TIGHT_LABEL_SECONDS}",
-                lambda: _load_early_tail(BIAS_HORIZON_MINUTES, TIGHT_LABEL_SECONDS),
-                _EARLY_TAIL_CODEC,
-            ),
             ("quality", _load_quality, _model_codec(DataQuality)),
-            (
-                f"replay:{REPLAY_DEFAULT_LIMIT}:{REPLAY_DEFAULT_MIN_STOPS}",
-                lambda: _load_replay(REPLAY_DEFAULT_LIMIT, REPLAY_DEFAULT_MIN_STOPS),
-                _model_list_codec(ReplayTripSummary),
-            ),
         ]
         warmed = 0
         for key, produce, codec in views:
@@ -791,28 +762,20 @@ def create_app(
     async def _load_bias(horizon: int, max_ping_gap: int) -> dict[str, dict]:
         """Measured bias per stop-and-route and per route, in seconds.
 
-        One aggregate rather than a query per arrival. Only changes when the
-        pipeline runs, so it sits behind the same TTL cache as everything else.
+        Read from tables the nightly pipeline builds (ADR-0065). Computing it here
+        scanned all of prediction_errors, about five minutes on the host, so it was
+        cancelled by the serving timeout every time. Empty tables mean no correction,
+        and the arrivals still show MTS's own time.
         """
         pair_rows = await db().fetch(
-            """
-            select stop_id, route_id, count(*) as n, avg(error_seconds)::float8 as bias
-            from prediction_errors
-            where source = 'mts' and horizon_minutes = $1 and ping_gap_seconds <= $2
-              and route_id is not null
-            group by stop_id, route_id
-            """,
+            "select stop_id, route_id, n, bias from stop_route_bias "
+            "where horizon_minutes = $1 and max_ping_gap = $2",
             horizon,
             max_ping_gap,
         )
         route_rows = await db().fetch(
-            """
-            select route_id, count(*) as n, avg(error_seconds)::float8 as bias
-            from prediction_errors
-            where source = 'mts' and horizon_minutes = $1 and ping_gap_seconds <= $2
-              and route_id is not null
-            group by route_id
-            """,
+            "select route_id, n, bias from route_bias "
+            "where horizon_minutes = $1 and max_ping_gap = $2",
             horizon,
             max_ping_gap,
         )
@@ -828,20 +791,12 @@ def create_app(
 
         Positive error means the bus came before MTS said, so the 90th percentile
         is how early the early buses were. Route level rather than stop level,
-        because a percentile needs far more observations than a mean to settle and
-        most stop and route pairs do not have them.
+        because a percentile needs far more observations than a mean to settle.
+        Read from route_early_tail, built nightly (ADR-0065).
         """
         rows = await db().fetch(
-            """
-            select route_id, count(*) as n,
-                   avg(error_seconds)::float8 as mean,
-                   (percentile_cont(0.9) within group (order by error_seconds))::float8
-                       as p90
-            from prediction_errors
-            where source = 'mts' and horizon_minutes = $1 and ping_gap_seconds <= $2
-              and route_id is not null
-            group by route_id
-            """,
+            "select route_id, n, mean, p90 from route_early_tail "
+            "where horizon_minutes = $1 and max_ping_gap = $2",
             horizon,
             max_ping_gap,
         )
@@ -910,61 +865,29 @@ def create_app(
         )
 
     async def _load_replay(limit: int, min_stops: int) -> list[ReplayTripSummary]:
+        # replay_candidates holds every trip that meets the label and daylight
+        # standard, built nightly (ADR-0065). The ranking stays here, in the order
+        # the live query did it: rank each day's trips newest first, keep a bounded
+        # pool per day so one busy day cannot crowd out the rest, and only then
+        # drop the trips without enough MTS and LGBM coverage or without a trip row.
         rows = await db().fetch(
             """
-            with good as (
-                select a.start_date, a.trip_id, a.feed_version,
-                       count(*) as stops,
-                       min(a.arrived_at) as started_at,
-                       max(a.arrived_at) as ended_at,
-                       min(a.vehicle_id) as vehicle_id
-                from arrivals a
-                group by a.start_date, a.trip_id, a.feed_version
-                having count(*) >= $2
-                   and max(a.ping_gap_seconds) <= $3
-                   and bool_and(a.ping_gap_seconds is not null)
-                   and extract(hour from min(a.arrived_at) at time zone $4)
-                       between 7 and 18
-            ), ranked as (
-                -- A bounded pool per day, so one busy day cannot crowd out the rest.
+            select start_date, trip_id, route_id, route_short_name, route_type,
+                   headsign, started_at, ended_at, stops, pings
+            from (
                 select *, row_number() over (
                     partition by start_date order by ended_at desc
                 ) as day_rank
-                from good
-            ), pool as (
-                select * from ranked where day_rank <= $1 * 3
-            )
-            select g.start_date, g.trip_id, t.route_id, r.route_short_name,
-                   r.route_type, t.trip_headsign as headsign,
-                   g.started_at, g.ended_at, g.stops,
-                   (select count(*) from vehicle_positions v
-                     where v.trip_id = g.trip_id and v.start_date = g.start_date
-                       and v.lat is not null) as pings
-            from pool g
-            join lateral (
-                select count(*) as covered
-                from arrivals a2
-                where a2.start_date = g.start_date and a2.trip_id = g.trip_id
-                  and exists (
-                      select 1 from prediction_errors m
-                      where m.start_date = a2.start_date and m.trip_id = a2.trip_id
-                        and m.stop_sequence = a2.stop_sequence
-                        and m.horizon_minutes = 5 and m.source = 'mts')
-                  and exists (
-                      select 1 from prediction_errors l
-                      where l.start_date = a2.start_date and l.trip_id = a2.trip_id
-                        and l.stop_sequence = a2.stop_sequence
-                        and l.horizon_minutes = 5 and l.source = 'lgbm')
-            ) cov on cov.covered >= 0.7 * g.stops
-            join trips t on t.feed_version = g.feed_version and t.trip_id = g.trip_id
-            left join routes r on r.feed_version = g.feed_version
-                              and r.route_id = t.route_id
-            order by g.ended_at desc
+                from replay_candidates
+                where stops >= $2
+            ) ranked
+            where day_rank <= $1 * 3
+              and covered >= 0.7 * stops
+              and has_trip
+            order by ended_at desc
             """,
             limit,
             min_stops,
-            TIGHT_LABEL_SECONDS,
-            SERVICE_TZ.key,
         )
         # Dense pings make a smooth replay; sparse ones would teleport.
         dense = [row for row in rows if row["pings"] >= row["stops"]]
@@ -1473,10 +1396,9 @@ def create_app(
         It is a statistical correction, not live model inference, and the response
         carries the basis and sample size so the client can say which.
         """
-        bias = await heavy.get(
+        bias = await cache.get(
             f"bias:{horizon}:{TIGHT_LABEL_SECONDS}",
             lambda: _load_bias(horizon, TIGHT_LABEL_SECONDS),
-            _BIAS_CODEC,
         )
         stop_bias: dict[tuple[str, str], tuple[int, float]] = bias["stop_route"]
         route_bias: dict[str, tuple[int, float]] = bias["route"]
@@ -1661,15 +1583,13 @@ def create_app(
             if r["observed_at"] >= now - tp.LIVE_PREDICTION_MAX_AGE
         }
 
-        bias = await heavy.get(
+        bias = await cache.get(
             f"bias:{BIAS_HORIZON_MINUTES}:{TIGHT_LABEL_SECONDS}",
             lambda: _load_bias(BIAS_HORIZON_MINUTES, TIGHT_LABEL_SECONDS),
-            _BIAS_CODEC,
         )
-        tails = await heavy.get(
+        tails = await cache.get(
             f"early_tail:{BIAS_HORIZON_MINUTES}:{TIGHT_LABEL_SECONDS}",
             lambda: _load_early_tail(BIAS_HORIZON_MINUTES, TIGHT_LABEL_SECONDS),
-            _EARLY_TAIL_CODEC,
         )
 
         def estimate(route_id: str | None, stop_id: str, mts: datetime | None, scheduled):
@@ -1840,10 +1760,8 @@ def create_app(
         week, so each day contributes in turn (its newest trip, then its second
         newest) until the limit, and the result is shown newest first.
         """
-        return await heavy.get(
-            f"replay:{limit}:{min_stops}",
-            lambda: _load_replay(limit, min_stops),
-            _model_list_codec(ReplayTripSummary),
+        return await cache.get(
+            f"replay:{limit}:{min_stops}", lambda: _load_replay(limit, min_stops)
         )
 
     @app.get("/api/replay/trips/{start_date}/{trip_id}", response_model=ReplayTrip)
