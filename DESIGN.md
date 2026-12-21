@@ -2817,3 +2817,63 @@ the rule needed no migration because the adopted model is stored as `lgbm`.
 per day count pass scan all history, so they grow with it. The decay assumes the
 network changes slowly. A service change (a route restructure) invalidates older
 days faster than a 28 day half-life forgets them, and there is no detector for that.
+
+## ADR-0062: Routes and the error distribution read the summary too, and the cache runs one query per key
+
+**Status.** Accepted.
+
+**Problem.** After ADR-0054 the headline was fast but the page still timed out or
+took many seconds. Measured against production: `/api/routes` and
+`/api/error-distribution` did not answer within 30 s, `/api/data-quality` took 12 s,
+`/api/replay/trips` 17 s. The host was idle and healthy. `prediction_errors` is 8 GB
+and the 1.8 GB host runs Postgres with `shared_buffers` at 128 MB, so every cold
+request reads the table from disk. The cache has no single flight, so several visitors
+arriving during one slow query each start their own copy, and the copies slow each
+other down until all of them time out.
+
+**Decision.**
+
+- *Error distribution reads `headline_summary`.* It already holds a histogram of
+  `abs_error_seconds` per source and horizon, which is the distribution, and every
+  error up to the cap is exact while the overflow bin sits above the last bucket. No
+  new table and no change to what is stored. Unlike the headline, it is not restricted
+  to the matched population, because the live query is not.
+- *Routes read a new `route_summary` (migration 008).* One row per (day, feed version,
+  route, source, horizon, band, gap tier, key source count) with a count and a sum of
+  absolute error. A mean needs no histogram, which keeps it small, and a route table
+  has no percentile. `refresh_headline_summary(day)` fills both tables in one pass
+  over the day, so they cannot disagree and no caller changes.
+- *The same trust rule as ADR-0054.* The summary answers only when every day in the
+  window is listed with today's tiers and cap, the filter is a tier, and the summary
+  is newer than the last model run. Days summarised before migration 008 have no route
+  rows, so `headline_summary_days.routes_refreshed_at` is null for them and routes use
+  the live query until they are rebuilt. Falling back is slow, never wrong.
+- *One query per cache key.* A per key lock, and a second look at the cache once it is
+  held, so ten requests for a cold key run the query once.
+- *A background warmer for the default views.* Every 45 s it requests the window, the
+  model run, the headline, and routes and distribution at each of the four horizons,
+  through the real endpoints so the cache keys are the visitor's. Each request has a 5
+  s limit, so a view that would fall back to the live scan is abandoned, not run.
+
+**Why the warmer is acceptable now.** ADR-0054 rejected warming because it only moves
+the cost off the request, and the last heavy job on this host starved the collector
+(ADR-0049). That holds for a 30 s query. It does not hold for a read of a few
+thousand summary rows that takes milliseconds, and the time limit keeps it that way.
+
+**Rejected.**
+
+- *Raising `shared_buffers` first.* Helps every query a little and none enough: the
+  working set is 8 GB on a 1.8 GB host. A change to the production database host, to
+  do after the cheap fixes if the page is still slow.
+- *Adding `route_id` to `headline_summary`.* Multiplies its rows by roughly the route
+  count to give a mean that needs two numbers.
+- *A longer cache TTL.* Makes every setting change look stale. The warmer gives the
+  same cold start protection without it.
+
+**Not fixed here.** `/api/data-quality` (12 s), `/api/replay/trips` (17 s) and
+`/api/stops` (5.6 s, 223 KB) still scan or build large results. They are next.
+
+**What breaks at scale.** `route_summary` grows with routes times sources times
+horizons times bands times tiers per day, about a few hundred thousand rows a week,
+which is small next to the 26M row table it replaces. The warmer is per process, so a
+second API worker would warm separately. The lock is per process too.

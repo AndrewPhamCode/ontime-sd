@@ -406,6 +406,16 @@ sixty seconds keyed on every parameter that changes the result, and a second
 cache in front of it would answer a changed setting with the previous setting's
 numbers, which is the bug ADR-0039 exists to prevent.
 
+### The routes table or the error chart is slow or empty after a deploy
+
+Those two read `route_summary` and `headline_summary` (ADR-0062). Days summarised
+before migration 008 have no route rows, so the routes table uses the slow live query
+until they are rebuilt. Rebuild the test window once, on the host:
+
+    make headline-summary FROM=<test_from> TO=<test_to>
+
+`ship-model.sh` and the weekly job rebuild these days themselves.
+
 ### Tearing it down
 
     make infra-destroy
