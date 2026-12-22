@@ -3080,6 +3080,17 @@ collector only exports and loads (ADR-0049), a week loads whole or not at all, t
   expire between the export and the load.
 - *Memory.* Every run prints the runner's peak memory in use, since the 16 GB is
   shared with the scratch Postgres.
+- *The collector comes first.* Every session the job opens on the collector has
+  no parallel workers (one of the two cores stays free), a 10 s lock timeout and
+  the 30 minute batch statement timeout, and compression and upload run under
+  `nice -n 19`. On every exit the job reads `poll_log` for its own run and fails
+  if vehicle positions went more than 60 s without a good poll, so a run that
+  cost data says so.
+- *The role finds the collector by its tag.* The running collector's `user_data`
+  predates ADR-0052, so Terraform plans to replace it, and anything that refers to
+  `aws_instance.collector` is pulled into that plan, even under `-target`. The
+  trainer policy looks the instance up instead. The drift is left for a planned
+  window and is a warning in the RUNBOOK.
 
 **Rejected.**
 
