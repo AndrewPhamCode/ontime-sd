@@ -1,0 +1,127 @@
+name: weekly-train
+
+# The weekly model run on a GitHub runner instead of an r7g.large (the AWS Free
+# plan rejects instance types over 8 GB, ADR-0060). A public repository's
+# ubuntu-latest runner has 16 GB, and it costs nothing. The job itself is
+# scripts/weekly-train-host.sh, unchanged: the collector is only asked, over SSM,
+# to export to S3 and to load a finished week in one transaction (ADR-0049).
+#
+# Off until it is switched on, three ways:
+#   - TRAINER_ROLE_ARN, HANDOFF_BUCKET and COLLECTOR_INSTANCE_ID are repository
+#     variables. Until they exist, every run stops at the first step.
+#   - The schedule only runs when the repository variable TRAINER_ENABLED is
+#     "true". Setting it to anything else is the kill switch.
+#   - A manual run is a dry run unless that box is unticked: it reads and
+#     trains, but never writes to the collector.
+#
+# The repository is public, so these logs are public. The script prints counts,
+# dates and MAE only. Never add a step that prints rows or the environment.
+
+on:
+  schedule:
+    # Tuesday 13:00 UTC: 05:00 Pacific in winter, 06:00 in summer. Cron here is
+    # UTC only, and an hour of drift does not matter for a weekly job.
+    - cron: '0 13 * * 2'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: train, but do not load anything on the collector'
+        type: boolean
+        default: true
+
+# Two runs at once could pick the same week. A second run waits for the first
+# instead of cancelling it, because cancelling mid-load is what to avoid.
+concurrency:
+  group: weekly-train
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write # for the OIDC token, no long-lived AWS keys
+
+jobs:
+  train:
+    # Only from main, since the trainer role trusts only main, and the schedule
+    # only when enabled.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.TRAINER_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    # The EC2 template's ceiling (max_runtime = 4h). GitHub's own limit is 6h.
+    timeout-minutes: 240
+
+    env:
+      AWS_REGION: us-west-2
+      AWS_DEFAULT_REGION: us-west-2
+      # A scheduled run has no inputs, so it is a real run. A manual run follows
+      # the box, which defaults to a dry run.
+      DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && '1' || '0' }}
+
+    steps:
+      - name: Check configuration
+        env:
+          ROLE_ARN: ${{ vars.TRAINER_ROLE_ARN }}
+          HANDOFF_BUCKET: ${{ vars.HANDOFF_BUCKET }}
+          COLLECTOR_INSTANCE_ID: ${{ vars.COLLECTOR_INSTANCE_ID }}
+        run: |
+          missing=""
+          [ -n "$ROLE_ARN" ] || missing="$missing TRAINER_ROLE_ARN"
+          [ -n "$HANDOFF_BUCKET" ] || missing="$missing HANDOFF_BUCKET"
+          [ -n "$COLLECTOR_INSTANCE_ID" ] || missing="$missing COLLECTOR_INSTANCE_ID"
+          if [ -n "$missing" ]; then
+            echo "::error::not configured, missing repository variables:$missing"
+            exit 1
+          fi
+          echo "dry run: $DRY_RUN"
+
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      # The script needs docker, jq, psql and pg_isready. ubuntu-latest ships
+      # all four today; fail here, not halfway through a run, if that changes.
+      - name: Check tools
+        run: |
+          for t in docker jq psql pg_isready aws gzip base64; do
+            command -v "$t" >/dev/null || { echo "::error::$t is not installed"; exit 1; }
+          done
+
+      - name: Assume the trainer role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.TRAINER_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Train
+        env:
+          HANDOFF_BUCKET: ${{ vars.HANDOFF_BUCKET }}
+          COLLECTOR_INSTANCE_ID: ${{ vars.COLLECTOR_INSTANCE_ID }}
+        # Peak memory is the open question on a 16 GB runner shared with the
+        # scratch Postgres, so the whole machine is sampled, not just this
+        # process tree. Printed on every run, so a creep towards the limit
+        # shows up before it becomes an out-of-memory kill.
+        run: |
+          ( while :; do awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{print t-a}' /proc/meminfo; sleep 5; done ) \
+            > "$RUNNER_TEMP/mem-used-kb" &
+          sampler=$!
+          status=0
+          bash scripts/weekly-train-host.sh || status=$?
+          kill "$sampler" 2>/dev/null || true
+          total_kb="$(awk '/MemTotal/{print $2}' /proc/meminfo)"
+          sort -n "$RUNNER_TEMP/mem-used-kb" | tail -1 | awk -v t="$total_kb" \
+            '{printf "peak memory in use on the runner: %.1f GB of %.1f GB\n", $1/1048576, t/1048576}'
+          exit "$status"
+
+      # The same metrics the EC2 trainer sends, so the existing failure alarm
+      # covers this job. A dry run reports nothing: it is a test, not a run.
+      - name: Report the outcome
+        if: always() && env.DRY_RUN == '0' && vars.TRAINER_ROLE_ARN != ''
+        env:
+          OUTCOME: ${{ job.status }}
+        run: |
+          name=WeeklyTrainFailed
+          [ "$OUTCOME" = success ] && name=WeeklyTrainSucceeded
+          aws cloudwatch put-metric-data --namespace OnTimeSD --metric-name "$name" --value 1

@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # One weekly run, on the training host (infra/trainer.tf). ADR-0060.
 #
-# Needs: HANDOFF_BUCKET, COLLECTOR_INSTANCE_ID, AWS credentials from the instance
-# role, docker, uv, jq, psql. Run by infra/trainer_user_data.sh, which reports the
-# outcome and terminates the instance, so this script only has to exit non-zero
-# on any failure.
+# Needs: HANDOFF_BUCKET, COLLECTOR_INSTANCE_ID, AWS credentials, docker, uv, jq,
+# psql. Run by infra/trainer_user_data.sh on the training host, or by
+# .github/workflows/weekly-train.yml on a GitHub runner. Either caller reports the
+# outcome, so this script only has to exit non-zero on any failure.
+#
+# DRY_RUN=1 does everything except step 6: it reads from the collector, trains
+# and builds the load, but never writes to the collector. Use it for the first
+# run on a new host, to measure the export's cost and the job's peak memory.
 #
 # The collector is never reconfigured and never trains (ADR-0049). It is asked,
 # through SSM Run Command, to do two cheap things: copy tables out to S3, and
@@ -26,6 +30,9 @@
 set -euo pipefail
 
 : "${HANDOFF_BUCKET:?}" "${COLLECTOR_INSTANCE_ID:?}"
+DRY_RUN="${DRY_RUN:-0}"
+[[ "$DRY_RUN" == 0 || "$DRY_RUN" == 1 ]] || { echo "error: DRY_RUN must be 0 or 1" >&2; exit 1; }
+[[ "$DRY_RUN" == 1 ]] && echo "==> dry run: nothing will be written to the collector"
 B="$HANDOFF_BUCKET"
 C="$COLLECTOR_INSTANCE_ID"
 RUN="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -249,6 +256,10 @@ SQL
     printf "select refresh_serving_tables();\n"
   } | gzip -c > "$STAGE/load.sql.gz"
 
+  if [[ "$DRY_RUN" == 1 ]]; then
+    echo "==> dry run: built the load for $TEST_FROM..$TEST_TO ($(wc -l < "$STAGE/scored.csv" | tr -d ' ') rows), not loading it"
+    continue
+  fi
   aws s3 cp "$STAGE/load.sql.gz" "s3://$B/$PFX/load-$TEST_FROM.sql.gz" --only-show-errors
   echo "==> loading $TEST_FROM..$TEST_TO on the collector"
   ssm_run "set -euo pipefail; aws s3 cp s3://$B/$PFX/load-$TEST_FROM.sql.gz - | gunzip | $REMOTE_PSQL -t -A" | sed 's/^/    /'
