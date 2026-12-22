@@ -7,8 +7,9 @@ name: weekly-train
 # to export to S3 and to load a finished week in one transaction (ADR-0049).
 #
 # Off until it is switched on, three ways:
-#   - TRAINER_ROLE_ARN, HANDOFF_BUCKET and COLLECTOR_INSTANCE_ID are repository
-#     variables. Until they exist, every run stops at the first step.
+#   - TRAINER_ROLE_ARN, HANDOFF_BUCKET and COLLECTOR_INSTANCE_ID are variables
+#     of the weekly-train environment. Until they exist, every run stops at the
+#     first step.
 #   - The schedule only runs when the repository variable TRAINER_ENABLED is
 #     "true". Setting it to anything else is the kill switch.
 #   - A manual run is a dry run unless that box is unticked: it reads and
@@ -47,6 +48,10 @@ jobs:
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || vars.TRAINER_ENABLED == 'true')
     runs-on: ubuntu-latest
+    # The trainer role trusts this environment's OIDC subject, and nothing else
+    # (infra/trainer_github.tf). The environment only allows main, so a run from
+    # any other branch cannot reach AWS. ADR-0066.
+    environment: weekly-train
     # The EC2 template's ceiling (max_runtime = 4h). GitHub's own limit is 6h.
     timeout-minutes: 240
 
@@ -94,6 +99,10 @@ jobs:
         with:
           role-to-assume: ${{ vars.TRAINER_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+          # The default is one hour, and a run can take longer. Credentials that
+          # expire mid-run would fail it between the export and the load. The
+          # role allows 4h (max_session_duration), the same as timeout-minutes.
+          role-duration-seconds: 14400
 
       - name: Train
         env:
