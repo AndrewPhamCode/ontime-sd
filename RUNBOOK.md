@@ -282,6 +282,20 @@ Then a key to reach the box with, and the variables:
 
 ### Apply
 
+> **Warning (2026-12-22): a full apply replaces the collector right now.** The
+> running instance was launched before `user_data.sh` changed to the 15 s poll
+> interval (ADR-0052), and `user_data` forces replacement. Until that is fixed on
+> purpose, in a window where a rebuild is acceptable, apply only a saved,
+> targeted plan, and read the summary line before applying:
+>
+>     cd infra
+>     terraform plan -target=<resource> -out=change.tfplan
+>     # the summary must say "0 to destroy"; if it lists aws_instance.collector, stop
+>     terraform apply change.tfplan
+>
+> The data volume is separate and is reattached, so a replacement should not
+> lose history, but collection stops for the length of the rebuild.
+
     make infra-init
     make infra-plan          # read it; this is the step that starts costing money
     make infra-apply

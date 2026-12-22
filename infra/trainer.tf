@@ -111,6 +111,19 @@ resource "aws_iam_role" "trainer" {
   })
 }
 
+# The collector as it runs, found by its Name tag. Fails the plan if there is not
+# exactly one running, which is the right outcome: there is nothing to grant.
+data "aws_instance" "collector_running" {
+  filter {
+    name   = "tag:Name"
+    values = ["ontime-sd-collector"]
+  }
+  filter {
+    name   = "instance-state-name"
+    values = ["running"]
+  }
+}
+
 data "aws_iam_policy_document" "trainer" {
   statement {
     sid       = "HandoffObjects"
@@ -128,12 +141,18 @@ data "aws_iam_policy_document" "trainer" {
 
   # Run a shell command on the collector, and only the collector. The document is
   # AWS's own AWS-RunShellScript; the instance is named, not wildcarded.
+  #
+  # The instance comes from data.aws_instance.collector_running, not from
+  # aws_instance.collector. The running collector's user_data predates the 15 s
+  # poll change (ADR-0052), so Terraform plans to replace it, and anything that
+  # depends on the resource is dragged into that replacement, even under
+  # -target. Looking the instance up keeps role changes away from it. ADR-0066.
   statement {
     sid     = "RunCommandOnTheCollector"
     effect  = "Allow"
     actions = ["ssm:SendCommand"]
     resources = [
-      aws_instance.collector.arn,
+      data.aws_instance.collector_running.arn,
       "arn:aws:ssm:${var.region}::document/AWS-RunShellScript",
     ]
   }
