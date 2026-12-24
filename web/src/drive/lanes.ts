@@ -9,6 +9,7 @@
  *  only: nothing here changes a distance, a time or an error. */
 import { angleDelta, pointAt, type LonLat, type Path } from '../lib/replay';
 import type { Road, RoadMatch, RoadProfile } from '../lib/roads';
+import type { RoadHeights } from './elevation';
 
 export const LANE_WIDTH = 3.4;
 
@@ -79,6 +80,9 @@ export interface Corridor {
   /** Oncoming lanes, and how far left of the rightmost lane the nearest one is. */
   oncoming: Uint8Array;
   oncomingOffset: Float32Array;
+  /** Height of the road, and of the oncoming one, which can be a separate bridge. */
+  z: Float64Array;
+  oncomingZ: Float64Array;
   /** Posted limit, mph. 0 where unknown. */
   mph: Uint8Array;
   length: number;
@@ -119,7 +123,33 @@ function smooth(values: Float64Array, passes: number): void {
  *  the line falls back to the route shape instead of cutting across. */
 const MAX_BRIDGE_SAMPLES = 6;
 
-export function buildCorridor(path: Path, profile: RoadProfile | null): Corridor {
+/** No road climbs faster than this. Real approaches here peak at about 9%. */
+const MAX_SLOPE = 0.12;
+
+/** Spread a sudden change of height over the distance a road would need for it.
+ *
+ *  Where roads are stacked, the match can hop from the lower to the upper one within one
+ *  step, and the bus would jump 6 m. Each point becomes the average of the lowest climb
+ *  that clears everything near it and the highest one that stays under it. Neither is
+ *  steeper than the limit, so nor is the average, and an ordinary climb is untouched. */
+function easeClimbs(z: Float64Array, step: number) {
+  const over = Float64Array.from(z);
+  const under = Float64Array.from(z);
+  const limit = MAX_SLOPE * step;
+  const relax = (i: number, from: number) => {
+    over[i] = Math.max(over[i]!, over[from]! - limit);
+    under[i] = Math.min(under[i]!, under[from]! + limit);
+  };
+  for (let i = 1; i < z.length; i += 1) relax(i, i - 1);
+  for (let i = z.length - 2; i >= 0; i -= 1) relax(i, i + 1);
+  for (let i = 0; i < z.length; i += 1) z[i] = (over[i]! + under[i]!) / 2;
+}
+
+export function buildCorridor(
+  path: Path,
+  profile: RoadProfile | null,
+  heights: RoadHeights | null = null,
+): Corridor {
   const step = profile?.step ?? 10;
   const n = Math.max(2, Math.floor(path.length / step) + 1);
   const frame = frameAt(path.points[0] ?? [0, 0]);
@@ -131,6 +161,8 @@ export function buildCorridor(path: Path, profile: RoadProfile | null): Corridor
     lanes: new Uint8Array(n),
     oncoming: new Uint8Array(n),
     oncomingOffset: new Float32Array(n),
+    z: new Float64Array(n),
+    oncomingZ: new Float64Array(n),
     mph: new Uint8Array(n),
     length: path.length,
   };
@@ -160,6 +192,9 @@ export function buildCorridor(path: Path, profile: RoadProfile | null): Corridor
     c.x[i] = cx + cos * right;
     c.y[i] = cy - sin * right;
     c.lanes[i] = along;
+    c.z[i] = heights?.at(m.road, m.along) ?? 0;
+    c.oncomingZ[i] =
+      (m.opposite ? heights?.at(m.opposite.road, m.opposite.along) : c.z[i]) ?? 0;
     c.mph[i] = (m.forward ? m.road.mph : m.road.mphBack) ?? 0;
     if (back > 0) {
       c.oncoming[i] = back;
@@ -180,6 +215,10 @@ export function buildCorridor(path: Path, profile: RoadProfile | null): Corridor
 
   bridge(c.x, known);
   bridge(c.y, known);
+  bridge(c.z, known);
+  bridge(c.oncomingZ, known);
+  easeClimbs(c.z, step);
+  easeClimbs(c.oncomingZ, step);
   // OSM redraws a road's centreline wherever a turn lane or median starts, which
   // shifts the lane a few metres sideways at once. A bus does not swerve there, so
   // the sideways part is smoothed over about 100 m, apart from the route itself.
@@ -239,10 +278,18 @@ export interface LanePoint {
   y: number;
   /** Compass heading, degrees. */
   heading: number;
+  z: number;
+  /** Metres climbed per metre travelled. */
+  slope: number;
 }
 
 /** A point `distance` along the route and `left` metres left of the rightmost lane. */
-export function lanePoint(c: Corridor, distance: number, left = 0): LanePoint {
+export function lanePoint(
+  c: Corridor,
+  distance: number,
+  left = 0,
+  oncoming = false,
+): LanePoint {
   const last = c.x.length - 1;
   const f = Math.max(0, Math.min(last - 1e-6, distance / c.step));
   const i = Math.floor(f);
@@ -259,8 +306,11 @@ export function lanePoint(c: Corridor, distance: number, left = 0): LanePoint {
   };
   const [x, dx] = curve(c.x);
   const [y, dy] = curve(c.y);
+  const [z, dz] = curve(oncoming ? c.oncomingZ : c.z);
   const len = Math.hypot(dx, dy) || 1;
   return {
+    z: Math.max(0, z),
+    slope: dz / Math.max(1, len),
     x: x - (dy / len) * left,
     y: y + (dx / len) * left,
     heading: ((Math.atan2(dx, dy) * 180) / Math.PI + 360) % 360,

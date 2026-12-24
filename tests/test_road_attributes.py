@@ -46,3 +46,17 @@ def test_a_motorway_is_oneway_by_default():
 def test_driveways_and_tunnels_are_left_out():
     assert road_from_way(way(highway="service", service="driveway")) is None
     assert road_from_way(way(tunnel="yes")) is None
+
+
+def test_a_bridge_has_a_level_and_an_ordinary_road_does_not():
+    assert road_from_way(way(bridge="yes", layer="2"))["level"] == 2
+    assert road_from_way(way(bridge="viaduct"))["level"] == 1
+    assert "level" not in road_from_way(way(layer="1"))
+    assert "level" not in road_from_way(way(bridge="no"))
+
+
+def test_names_and_signs_are_kept():
+    road = road_from_way(
+        way(highway="motorway_link", ref="I 15", **{"destination": "Escondido;Poway"})
+    )
+    assert (road["ref"], road["destination"]) == ("I 15", "Escondido;Poway")

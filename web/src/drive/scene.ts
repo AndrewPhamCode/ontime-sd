@@ -8,6 +8,13 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { createCarFleet, type CarPose } from './cars';
 import { placement, type Placement } from './placement';
+import type { Palette } from './driveStyle';
+import type { RoadHeights } from './elevation';
+import type { Frame } from './lanes';
+import { createRoadLayer } from './roadLayer';
+import type { Road } from '../lib/roads';
+import { createSignBoards } from './signBoards';
+import type { ExitSign } from './signs';
 import { createScenery, type Scenery } from './scenery';
 import { BUS_LENGTH, TROLLEY_LENGTH, buildBus, buildTrolley } from './vehicleLayer';
 
@@ -22,6 +29,9 @@ export interface ScenePoint {
   x: number;
   y: number;
   heading: number;
+  /** Height of the road, and metres climbed per metre travelled. */
+  z: number;
+  slope: number;
 }
 
 export interface TurnSign {
@@ -47,6 +57,10 @@ export interface SceneFrame {
   x: number;
   y: number;
   heading: number;
+  z: number;
+  slope: number;
+  /** The view jumped here, as after a seek, rather than driving. */
+  jumped: boolean;
   trolley: boolean;
   /** The road ahead, nearest first. */
   ribbon: readonly ScenePoint[];
@@ -91,8 +105,8 @@ function createRibbon() {
       const h = radians(p.heading);
       const rx = Math.cos(h) * (RIBBON_WIDTH / 2);
       const ry = -Math.sin(h) * (RIBBON_WIDTH / 2);
-      position.setXYZ(i * 2, p.x - rx, p.y - ry, 0.06);
-      position.setXYZ(i * 2 + 1, p.x + rx, p.y + ry, 0.06);
+      position.setXYZ(i * 2, p.x - rx, p.y - ry, p.z + 0.08);
+      position.setXYZ(i * 2 + 1, p.x + rx, p.y + ry, p.z + 0.08);
       const u = i / Math.max(1, n - 1);
       const alpha = 0.92 * (1 - u * u);
       color.setXYZW(i * 2, tint.r, tint.g, tint.b, alpha);
@@ -153,7 +167,7 @@ function createChevrons() {
   const update = (turn: TurnSign | null) => {
     group.visible = turn !== null && turn.opacity > 0.01;
     if (!turn || !group.visible) return;
-    group.position.set(turn.at.x, turn.at.y, 3.4);
+    group.position.set(turn.at.x, turn.at.y, turn.at.z + 3.4);
     group.rotation.z = -radians(turn.at.heading);
     // Mirrored, not turned round, so it still faces the bus.
     group.scale.x = turn.side === 'right' ? 1 : -1;
@@ -200,14 +214,17 @@ export interface DriveScene {
   };
   update: (frame: SceneFrame) => void;
   setScenery: (scenery: Scenery) => void;
+  setSigns: (signs: readonly ExitSign[]) => void;
+  setRoads: (roads: readonly Road[], heights: RoadHeights, frame: Frame) => void;
 }
 
-export function createDriveScene(day: boolean): DriveScene {
+export function createDriveScene(day: boolean, palette: Palette): DriveScene {
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera();
   let renderer: THREE.WebGLRenderer | null = null;
   let map: MapLike | null = null;
   let origin: Placement | null = null;
+  let height = 0;
 
   scene.add(
     new THREE.HemisphereLight(
@@ -231,7 +248,19 @@ export function createDriveScene(day: boolean): DriveScene {
   const fleet = createCarFleet(contactShadow(4.8, 1.9));
   const world = new THREE.Group();
   const scenery = createScenery();
-  world.add(scenery.group, fleet.group, ribbon.mesh, vehicle, chevrons.group);
+  const roads = createRoadLayer(palette);
+  const signs = createSignBoards();
+  // Turned to the road's slope first and its heading second.
+  vehicle.rotation.order = 'ZXY';
+  world.add(
+    roads.group,
+    signs.group,
+    scenery.group,
+    fleet.group,
+    ribbon.mesh,
+    vehicle,
+    chevrons.group,
+  );
   world.visible = false;
   scene.add(world);
 
@@ -272,13 +301,16 @@ export function createDriveScene(day: boolean): DriveScene {
         const distance = map.transform.cameraToCenterDistance / pixelsPerMetre;
         const pitch = radians(map.getPitch());
         const facing = radians(map.getBearing());
+        // With the bus on a bridge the map is aimed at the ground beyond it: camera.ts.
+        const ahead = height * Math.tan(pitch);
+        const [aimX, aimY] = [Math.sin(facing) * ahead, Math.cos(facing) * ahead];
         camera.up.copy(up);
         camera.position.set(
-          -Math.sin(facing) * Math.sin(pitch) * distance,
-          -Math.cos(facing) * Math.sin(pitch) * distance,
+          aimX - Math.sin(facing) * Math.sin(pitch) * distance,
+          aimY - Math.cos(facing) * Math.sin(pitch) * distance,
           Math.cos(pitch) * distance,
         );
-        camera.lookAt(0, 0, 0);
+        camera.lookAt(aimX, aimY, 0);
         camera.updateMatrixWorld();
         const k = origin.scale;
         toMercator.makeScale(k, -k, k).setPosition(origin.x, origin.y, 0);
@@ -298,14 +330,26 @@ export function createDriveScene(day: boolean): DriveScene {
     update(frame) {
       origin = placement(frame.lon, frame.lat, frame.heading);
       vehicle.rotation.z = -origin.heading;
+      vehicle.rotation.x = Math.atan(frame.slope);
+      vehicle.position.z = frame.z;
+      height = frame.z;
+      roads.update(frame.x, frame.y, frame.jumped);
       bus.visible = !frame.trolley;
       trolley.visible = frame.trolley;
       ribbon.update(frame.ribbon);
       chevrons.update(frame.turn);
       fleet.update(frame.cars);
       scenery.update(frame.x, frame.y);
+      signs.update(frame.x, frame.y);
       world.visible = true;
       map?.triggerRepaint();
+    },
+    setRoads(next, heights, frame) {
+      roads.set(next, heights, frame);
+      map?.triggerRepaint();
+    },
+    setSigns(next) {
+      signs.set(next);
     },
     setScenery(next) {
       scenery.set(next);

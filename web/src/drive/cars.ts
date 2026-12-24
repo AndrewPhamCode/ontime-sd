@@ -197,6 +197,9 @@ export interface CarPose {
   y: number;
   /** Compass heading, degrees. */
   heading: number;
+  z: number;
+  /** Climb in the direction the car faces. */
+  slope: number;
   model: number;
   paint: number;
   shown: number;
@@ -255,6 +258,8 @@ export function createCarFleet(shadow: THREE.Mesh): CarFleet {
   const local = new THREE.Matrix4();
   const turn = new THREE.Quaternion();
   const axis = new THREE.Vector3(0, 0, 1);
+  const tilt = new THREE.Quaternion();
+  const across = new THREE.Vector3(1, 0, 0);
   const at = new THREE.Vector3();
   const size = new THREE.Vector3();
 
@@ -268,8 +273,10 @@ export function createCarFleet(shadow: THREE.Mesh): CarFleet {
         const slot = used[car.model]!;
         if (slot >= MAX_PER_MODEL || car.shown <= 0.01) continue;
         used[car.model] = slot + 1;
-        turn.setFromAxisAngle(axis, (-car.heading * Math.PI) / 180);
-        body.compose(at.set(car.x, car.y, 0), turn, size.setScalar(car.shown));
+        turn
+          .setFromAxisAngle(axis, (-car.heading * Math.PI) / 180)
+          .multiply(tilt.setFromAxisAngle(across, Math.atan(car.slope)));
+        body.compose(at.set(car.x, car.y, car.z), turn, size.setScalar(car.shown));
         const mesh = meshes[car.model]!;
         mesh.paint.setMatrixAt(slot, body);
         mesh.paint.setColorAt(

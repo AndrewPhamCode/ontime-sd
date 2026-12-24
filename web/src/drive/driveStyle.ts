@@ -10,6 +10,7 @@
  *  the camera comes down. */
 import type maplibregl from 'maplibre-gl';
 import type { Road } from '../lib/roads';
+import { heightsFor } from './elevation';
 import { roadFeatures } from './roadMarkings';
 
 export interface Palette {
@@ -22,6 +23,11 @@ export interface Palette {
   wood: string;
   road: string;
   roadEdge: string;
+  /** Freeway lanes, their shoulders, and the solid parts of a bridge or ramp. */
+  freeway: string;
+  shoulder: string;
+  concrete: string;
+  earth: string;
   marking: string;
   centreLine: string;
   rail: string;
@@ -45,6 +51,10 @@ const NIGHT: Palette = {
   wood: '#0e1b16',
   road: '#2b3038',
   roadEdge: '#454c57',
+  freeway: '#3a414b',
+  shoulder: '#262b32',
+  concrete: '#7b8491',
+  earth: '#4a5059',
   marking: 'rgba(214, 222, 234, 0.6)',
   centreLine: '#d9a92e',
   rail: '#6a7380',
@@ -67,6 +77,10 @@ const DAY: Palette = {
   wood: '#71895a',
   road: '#54585e',
   roadEdge: '#cbc7bc',
+  freeway: '#85868a',
+  shoulder: '#66696d',
+  concrete: '#c9c6bf',
+  earth: '#b7ae9a',
   marking: 'rgba(255, 255, 255, 0.92)',
   centreLine: '#e8b22c',
   rail: '#857c70',
@@ -122,6 +136,17 @@ const inClasses = (classes: string[]): maplibregl.ExpressionSpecification => [
   ['in', ['get', 'class'], ['literal', classes]],
 ];
 
+/** The tiles file a ramp under the class of the road it serves, so without this a one lane
+ *  ramp is drawn as wide as the freeway beside it. */
+function rampAware(width: number, extra: number): maplibregl.ExpressionSpecification {
+  const at = (zoom: number): maplibregl.ExpressionSpecification => [
+    '*',
+    ['+', ['case', ['==', ['get', 'ramp'], 1], Math.min(width, 5.5), width], extra],
+    pxPerMetre(zoom),
+  ];
+  return ['interpolate', ['exponential', 2], ['zoom'], 10, at(10), 22, at(22)];
+}
+
 /** Like `metres`, for a width or offset held on each feature. */
 function metresOf(property: string, extra = 0): maplibregl.ExpressionSpecification {
   const at = (zoom: number): maplibregl.ExpressionSpecification => [
@@ -139,9 +164,27 @@ export function addRoads(
   roads: readonly Road[],
   before: string,
   palette: Palette,
+  raised: boolean,
 ) {
-  if (roads.length === 0 || !map.getStyle() || map.getSource('drive-roads')) return;
-  map.addSource('drive-roads', { type: 'geojson', data: roadFeatures(roads) });
+  if (roads.length === 0 || !map.getStyle()) return;
+  const data = roadFeatures(roads, raised ? heightsFor(roads) : null);
+  if (raised)
+    // The 3D scene draws the bridges, so the basemap must not paint them flat across
+    // the road underneath.
+    for (const layer of map.getStyle().layers)
+      if (layer.type === 'line' && layer['source-layer'] === 'transportation')
+        if (layer.id !== 'drive-rail')
+          map.setFilter(layer.id, [
+            'all',
+            (layer.filter ?? true) as maplibregl.ExpressionSpecification,
+            ['!=', ['get', 'brunnel'], 'bridge'],
+          ]);
+  const existing = map.getSource('drive-roads') as maplibregl.GeoJSONSource | undefined;
+  if (existing) {
+    existing.setData(data);
+    return;
+  }
+  map.addSource('drive-roads', { type: 'geojson', data });
   // The basemap's own markings are placed by class and would show through as extras.
   for (const id of ['drive-lane-centre', 'drive-lane-edge--1', 'drive-lane-edge-1'])
     if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', 'none');
@@ -150,9 +193,15 @@ export function addRoads(
     ['get', 'kind'],
     k,
   ];
+  const byKind = (freeway: string, street: string): maplibregl.ExpressionSpecification => [
+    'case',
+    ['get', 'freeway'],
+    freeway,
+    street,
+  ];
   for (const [id, extra, color] of [
-    ['drive-surface-edge', 2.2, palette.roadEdge],
-    ['drive-surface', 1, palette.road],
+    ['drive-surface-edge', 3.4, byKind(palette.shoulder, palette.roadEdge)],
+    ['drive-surface', 1, byKind(palette.freeway, palette.road)],
   ] as const) {
     map.addLayer(
       {
@@ -283,7 +332,7 @@ export function applyDriveStyle(map: maplibregl.Map, palette: Palette): void {
         layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
           'line-color': palette.roadEdge,
-          'line-width': metres(road.width + EDGE_EXTRA),
+          'line-width': rampAware(road.width, EDGE_EXTRA),
         },
       },
       before,
@@ -298,7 +347,7 @@ export function applyDriveStyle(map: maplibregl.Map, palette: Palette): void {
         'source-layer': 'transportation',
         filter: inClasses(road.classes),
         layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: { 'line-color': palette.road, 'line-width': metres(road.width) },
+        paint: { 'line-color': palette.road, 'line-width': rampAware(road.width, 0) },
       },
       before,
     );

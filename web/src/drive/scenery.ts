@@ -136,7 +136,7 @@ export function createScenery() {
     const near = (px: number, py: number) => Math.hypot(px - x, py - y) < RANGE;
     const post = (p: ScenePoint) =>
       m.compose(
-        at.set(p.x - x, p.y - y, 0),
+        at.set(p.x - x, p.y - y, p.z),
         turn.setFromAxisAngle(up, (-p.heading * Math.PI) / 180),
         size.setScalar(1),
       );

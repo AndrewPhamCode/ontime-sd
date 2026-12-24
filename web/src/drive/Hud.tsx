@@ -1,7 +1,7 @@
 import type { ReplayTripSummary } from '../api/client';
 import { formatSignedMinutes } from '../lib/format';
 import { distanceAt, speedAt } from '../lib/replay';
-import { limitAt } from '../lib/roads';
+import { describeRoad, limitAt, roadAt } from '../lib/roads';
 import { nextStopIndex, type DriveModel, type DriveRoad } from './model';
 import { SPEEDS, type Replay } from './useReplay';
 
@@ -72,6 +72,8 @@ export function Hud({
   const mph = track ? Math.max(0, speedAt(track, t) * MPH_PER_MPS) : 0;
   const distance = track ? distanceAt(track, t) : 0;
   const limit = road?.profile ? limitAt(road.profile, distance) : null;
+  const under = road?.profile ? roadAt(road.profile, distance) : null;
+  const onRoad = under ? describeRoad(under.road) : null;
   const turn = road?.turns.find((x) => x.distance > distance) ?? null;
   const toTurn = turn ? turn.distance - distance : Infinity;
   const toNext = track && nextStop ? Math.max(0, nextStop.distance - distance) : 0;
@@ -112,6 +114,13 @@ export function Hud({
           </div>
         ) : null}
       </div>
+
+      {onRoad ? (
+        <div className="drive-road" data-kind={onRoad.kind}>
+          <b>{onRoad.kind}</b>
+          {onRoad.name ? <span>{onRoad.name}</span> : null}
+        </div>
+      ) : null}
 
       <div className="drive-next">
         {nextStop ? (

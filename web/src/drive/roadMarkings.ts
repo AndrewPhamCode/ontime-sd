@@ -5,6 +5,7 @@
  *  so the geometry is stored once per line and not recomputed. */
 import { metres as between, type LonLat } from '../lib/replay';
 import type { Road } from '../lib/roads';
+import type { RoadHeights } from './elevation';
 import { LANE_WIDTH, splitLanes } from './lanes';
 
 export type MarkingKind = 'dash' | 'centre' | 'edge';
@@ -71,8 +72,12 @@ export function cutLine(
   ]);
 }
 
-/** Every surface and lane line. Lines stop short of a junction, as painted ones do. */
-export function roadFeatures(roads: readonly Road[]): GeoJSON.FeatureCollection {
+/** Every surface and lane line on the ground. Lines stop short of a junction, as painted
+ *  ones do. Raised stretches are left out: roadMesh.ts builds those. */
+export function roadFeatures(
+  roads: readonly Road[],
+  heights: RoadHeights | null = null,
+): GeoJSON.FeatureCollection {
   // Three or more road ends meeting at a vertex is a junction. Two is one road
   // carrying on under another OSM id. Driveways and lanes do not break a street's paint.
   const meets = new Map<string, { ends: number; roads: Road[] }>();
@@ -96,11 +101,14 @@ export function roadFeatures(roads: readonly Road[]): GeoJSON.FeatureCollection 
     });
 
   for (const road of roads) {
-    add(road.line, { kind: 'surface', width: roadWidth(road) });
+    const raised = heights?.raised(road) ?? [];
+    const freeway = /^(motorway|trunk)/.test(road.class);
+    for (const piece of raised.length > 0 ? cutLine(road.line, raised) : [road.line])
+      add(piece, { kind: 'surface', width: roadWidth(road), freeway });
     const markings = markingsFor(road);
     if (markings.length === 0) continue;
 
-    const holes: [number, number][] = [];
+    const holes: (readonly [number, number])[] = [...raised];
     let d = 0;
     road.line.forEach((p, i) => {
       if (i > 0) d += between(road.line[i - 1]!, p);

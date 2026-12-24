@@ -1254,6 +1254,44 @@ body,
   gap: 6px;
 }
 
+/* The road under the bus: what kind it is, then its name. */
+.drive-road {
+  position: absolute;
+  top: 92px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  overflow: hidden;
+  max-width: 320px;
+  border-radius: 9px;
+  background: rgba(14, 20, 32, 0.78);
+  color: #fff;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.drive-road b,
+.drive-road span {
+  padding: 5px 10px;
+}
+
+.drive-road b {
+  background: #4b5563;
+}
+
+.drive-road[data-kind='Freeway'] b {
+  background: #0b6b3a;
+}
+
+.drive-road[data-kind='Ramp'] b {
+  background: #b45309;
+}
+
+.drive-road span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Says which part of the scene is not data. Always on screen with the cars. */
 .drive-sim {
   position: absolute;
@@ -1392,9 +1430,13 @@ body,
     width: auto;
   }
 
+  .drive-road {
+    top: 150px;
+  }
+
   .drive-sim {
     bottom: auto;
-    top: 150px;
+    top: 188px;
   }
 
   /* Over the road here, not the sky, so the number needs a ground of its own. */

@@ -16,6 +16,14 @@ export interface Road {
   lanes?: number;
   lanesForward?: number;
   lanesBack?: number;
+  /** Set on a bridge: how many roads deep it is, 1 being over the ground. */
+  level?: number;
+  name?: string;
+  /** Route number, such as "I 15". */
+  ref?: string;
+  /** What the sign for a ramp says. Several places are separated by semicolons. */
+  destination?: string;
+  destinationRef?: string;
   line: LonLat[];
 }
 
@@ -25,10 +33,12 @@ export interface RoadMatch {
   forward: boolean;
   /** The nearest point on the road's line. */
   at: LonLat;
+  /** How far along the road's line that is, metres. */
+  along: number;
   /** Compass bearing of travel along the road here. */
   heading: number;
   /** The other carriageway, on a divided road. */
-  opposite: { road: Road; at: LonLat } | null;
+  opposite: { road: Road; at: LonLat; along: number } | null;
 }
 
 /** The matched road every `step` metres along a path. Null where nothing fits. */
@@ -59,6 +69,8 @@ interface Segment {
   a: LonLat;
   b: LonLat;
   heading: number;
+  /** Distance along the road to `a`. */
+  from: number;
 }
 
 const cell = (lon: number, lat: number) =>
@@ -68,12 +80,15 @@ const cell = (lon: number, lat: number) =>
 function indexSegments(roads: readonly Road[]): Map<string, Segment[]> {
   const grid = new Map<string, Segment[]>();
   for (const road of roads) {
+    let along = 0;
     for (let i = 1; i < road.line.length; i += 1) {
       const a = road.line[i - 1]!;
       const b = road.line[i]!;
       const heading = bearing(a, b);
+      const from = along;
+      along += metres(a, b);
       if (heading === null) continue;
-      const segment = { road, a, b, heading };
+      const segment = { road, a, b, heading, from };
       // Sampled at under half a cell, so a long segment is in every cell it crosses.
       const pieces = Math.max(1, Math.ceil(metres(a, b) / 25));
       let last = '';
@@ -109,7 +124,7 @@ function angleBetween(a: number, b: number): number {
 /** The nearest road of the same class running the other way, on the left. */
 function pickOpposite(
   match: RoadMatch,
-  facing: readonly { road: Road; at: LonLat; off: number }[],
+  facing: readonly { road: Road; at: LonLat; along: number; off: number }[],
 ): RoadMatch['opposite'] {
   const r = (match.heading * Math.PI) / 180;
   const k = Math.cos((match.at[1] * Math.PI) / 180);
@@ -118,7 +133,7 @@ function pickOpposite(
   const nearest = facing
     .filter((f) => f.road.class === match.road.class && left(f.at))
     .sort((a, b) => a.off - b.off)[0];
-  return nearest ? { road: nearest.road, at: nearest.at } : null;
+  return nearest ? { road: nearest.road, at: nearest.at, along: nearest.along } : null;
 }
 
 export function matchRoads(path: Path, roads: readonly Road[]): RoadProfile {
@@ -131,7 +146,7 @@ export function matchRoads(path: Path, roads: readonly Road[]): RoadProfile {
     const p: LonLat = [here.lon, here.lat];
     let best: RoadMatch | null = null;
     let bestCost = Infinity;
-    const facing: { road: Road; at: LonLat; off: number }[] = [];
+    const facing: { road: Road; at: LonLat; along: number; off: number }[] = [];
     for (let dx = -1; dx <= 1; dx += 1) {
       for (let dy = -1; dy <= 1; dy += 1) {
         const bucket = grid.get(cell(p[0] + dx * CELL, p[1] + dy * CELL));
@@ -147,7 +162,8 @@ export function matchRoads(path: Path, roads: readonly Road[]): RoadProfile {
           const at = nearestOn(s.a, s.b, p);
           const off = metres(at, p);
           if (against) {
-            if (off <= MAX_MEDIAN_METRES) facing.push({ road: s.road, at, off });
+            if (off <= MAX_MEDIAN_METRES)
+              facing.push({ road: s.road, at, along: s.from + metres(s.a, at), off });
             continue;
           }
           if (off > MAX_OFFSET_METRES) continue;
@@ -162,6 +178,7 @@ export function matchRoads(path: Path, roads: readonly Road[]): RoadProfile {
               road: s.road,
               forward,
               at,
+              along: s.from + metres(s.a, at),
               heading: forward ? s.heading : (s.heading + 180) % 360,
               opposite: null,
             };
@@ -196,6 +213,25 @@ export function limitAt(profile: RoadProfile, distance: number): number | null {
   const match = roadAt(profile, distance);
   if (!match) return null;
   return (match.forward ? match.road.mph : match.road.mphBack) ?? null;
+}
+
+/** What to call the road the bus is on, and what kind of road it is. */
+export function describeRoad(road: Road): {
+  kind: 'Freeway' | 'Ramp' | 'Street';
+  name: string;
+} {
+  // "I 15" and "CA 163" in OSM; a San Diego driver writes I-15 and SR-163.
+  const number = (ref: string) =>
+    ref.split(';')[0]!.replace(/^CA /, 'SR ').replace(' ', '-');
+  if (road.class.endsWith('_link')) {
+    const to = road.destinationRef
+      ? number(road.destinationRef)
+      : (road.destination?.split(';')[0] ?? '');
+    return { kind: 'Ramp', name: to ? `to ${to}` : '' };
+  }
+  const freeway = road.class === 'motorway';
+  const name = freeway && road.ref ? number(road.ref) : (road.name ?? '');
+  return { kind: freeway ? 'Freeway' : 'Street', name };
 }
 
 let cached: Promise<Road[]> | null = null;
