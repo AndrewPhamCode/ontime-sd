@@ -43,7 +43,8 @@ export interface BusState {
 
 /** Repeated from vehicleLayer.ts, which would pull Three.js into this module. */
 export const BUS_LENGTH_M = 12.2;
-export const CAR_LENGTHS = [4.7, 4.8, 5.8, 5.2] as const;
+/** Hatchback, sedan, SUV, sports car: the models in cars.ts, in its order. */
+export const CAR_LENGTHS = [4.4, 5.2, 4.9, 4.5] as const;
 
 const AHEAD = 330;
 const BEHIND = 130;
@@ -189,7 +190,7 @@ export class Traffic {
 
   private make(dir: 1 | -1, lane: number, s: number): Car {
     const roll = this.random();
-    const model = roll < 0.45 ? 0 : roll < 0.78 ? 1 : roll < 0.92 ? 2 : 3;
+    const model = roll < 0.36 ? 0 : roll < 0.68 ? 1 : roll < 0.97 ? 2 : 3;
     const pace = 0.88 + this.random() * 0.2;
     return {
       id: this.nextId++,

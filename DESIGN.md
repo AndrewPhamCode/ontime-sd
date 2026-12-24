@@ -2487,7 +2487,7 @@ tested, so I changed the selection to deal across days."
 
 ## ADR-0056: The bus is a real 3D model in a MapLibre custom layer, built in code
 
-**Status:** Accepted
+**Status:** Accepted The code-built bus is replaced in Drive by ADR-0076; the main map still uses it.
 
 Drive started with the vehicle drawn as a flat top-down sprite on the map. It looked
 like an icon sliding along a line, not a vehicle on a road, which is the whole
@@ -3249,7 +3249,7 @@ touching anything the accuracy numbers depend on."
 
 ## ADR-0072: Simulated cars around a real bus, labelled as simulated
 
-**Status:** Accepted. Amends "nothing is simulated" in ADR-0055.
+**Status:** Accepted. Amends "nothing is simulated" in ADR-0055. The code-built cars are replaced by ADR-0076.
 
 **Decision.** Drive draws simulated cars around the replayed bus, on by default, with a
 label on screen for as long as they are: "Simulated traffic. The bus is a real recorded
@@ -3401,3 +3401,40 @@ longest frame 10 ms. Not measured on a phone.
 
 **In an interview.** "The shape is data and the front is decoration, and I say which is
 which."
+
+---
+
+## ADR-0076: Drive uses imported models for the bus and cars
+
+**Status:** Accepted. Changes ADR-0056 and ADR-0072.
+
+**Decision.** Drive's bus and cars come from two Sketchfab models, converted once into
+`web/public/models/vehicles.glb`. The trolley stays built in code, with more detail,
+because no free model of one turned up. The main map keeps the simple code-built vehicles:
+it draws them by the dozen, a few pixels long.
+
+**Why change.** ADR-0056 refused models because of hosting and licences. That held while
+vehicles were small. Drive puts a bus in the middle of the screen, and boxes looked like
+boxes. The cost turned out to be about 0.5 MB, fetched only when Drive opens.
+
+**Licence.** Both are Creative Commons Attribution, so the authors are credited in the map's
+attribution and in `web/public/models/CREDITS.md`, with what was changed.
+
+**What was changed.** The bus is a Russian city bus. Its fleet number, plates, badges and
+door signs were painted over and the white, blue and green livery already used on our map
+added, along with roof cooling units. It is a stand-in, not a model of an MTS bus. Four of
+the pack's cars are used, three everyday ones and an occasional sports car. There are no
+pickups or vans, because the pack has none.
+
+**How it is loaded.** The conversion runs by hand (`web/scripts/`), not in the build, so the
+build needs no 3D tools. It puts every part in the scene's own metres and axes, so the app
+never scales or turns a model. A test checks the file's car lengths against the ones the
+traffic simulation uses to keep gaps. Until the file arrives the code-built bus stands in,
+and if it never does, the trip still plays without cars.
+
+**What breaks at scale.** Each car model is three instanced draws however many cars there
+are. More models cost draws and download, so a richer mix would need texture and mesh
+compression.
+
+**In an interview.** "I reversed my own decision when the facts it rested on changed, and
+wrote down which ones."
