@@ -13,6 +13,7 @@ import type { RoadHeights } from './elevation';
 import type { Frame } from './lanes';
 import { createRoadLayer } from './roadLayer';
 import type { Road } from '../lib/roads';
+import { createBuildingLayer } from './buildingLayer';
 import { createSignBoards } from './signBoards';
 import type { ExitSign } from './signs';
 import { createScenery, type Scenery } from './scenery';
@@ -214,6 +215,8 @@ export interface DriveScene {
   };
   update: (frame: SceneFrame) => void;
   setScenery: (scenery: Scenery) => void;
+  /** Which tiles to read buildings from. Drawn until the next call. */
+  setBuildings: (frame: Frame, tileUrl: string) => void;
   setSigns: (signs: readonly ExitSign[]) => void;
   setRoads: (roads: readonly Road[], heights: RoadHeights, frame: Frame) => void;
 }
@@ -225,6 +228,7 @@ export function createDriveScene(day: boolean, palette: Palette): DriveScene {
   let map: MapLike | null = null;
   let origin: Placement | null = null;
   let height = 0;
+  let here: readonly [number, number] = [0, 0];
 
   scene.add(
     new THREE.HemisphereLight(
@@ -250,9 +254,11 @@ export function createDriveScene(day: boolean, palette: Palette): DriveScene {
   const scenery = createScenery();
   const roads = createRoadLayer(palette);
   const signs = createSignBoards();
+  const buildings = createBuildingLayer(day, () => map?.triggerRepaint());
   // Turned to the road's slope first and its heading second.
   vehicle.rotation.order = 'ZXY';
   world.add(
+    buildings.group,
     roads.group,
     signs.group,
     scenery.group,
@@ -285,6 +291,8 @@ export function createDriveScene(day: boolean, palette: Palette): DriveScene {
       render(_gl, matrix) {
         if (!renderer || !map || !origin) return;
         renderer.resetState();
+        // Here and not in update(), so the city keeps filling in while paused.
+        if (buildings.update(here[0], here[1])) map.triggerRepaint();
         if (!scene.environment) {
           // Something for paint and glass to reflect. Made once, on the first frame,
           // because it needs the GL context in a known state.
@@ -341,11 +349,16 @@ export function createDriveScene(day: boolean, palette: Palette): DriveScene {
       fleet.update(frame.cars);
       scenery.update(frame.x, frame.y);
       signs.update(frame.x, frame.y);
+      here = [frame.x, frame.y];
       world.visible = true;
       map?.triggerRepaint();
     },
     setRoads(next, heights, frame) {
       roads.set(next, heights, frame);
+      map?.triggerRepaint();
+    },
+    setBuildings(frame, tileUrl) {
+      buildings.set(frame, tileUrl);
       map?.triggerRepaint();
     },
     setSigns(next) {
