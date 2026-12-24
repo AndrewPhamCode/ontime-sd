@@ -3438,3 +3438,44 @@ compression.
 
 **In an interview.** "I reversed my own decision when the facts it rested on changed, and
 wrote down which ones."
+
+---
+
+## ADR-0077: Drive makes the bus stop at its stops, using a recorded wait where there is one
+
+**Status:** Accepted
+
+**Decision.** In Drive the bus brakes, pulls into a bay, stands with its hazards on and
+pulls away again. The stop lights up, the camera moves in and the card says "At stop" with
+how far off each prediction was. Display only: predictions, arrivals and errors are read
+from the trip and never from this.
+
+**Why.** Pings come every 20 to 30 seconds and Drive drew a straight line between them, so
+a short stop was averaged away. Over 13 bus trips the bus came to rest at about 1 stop in
+10, and always in the middle of its lane.
+
+**How long it waits.** The arrival time is recorded, so the pause starts there.
+
+- Where consecutive pings keep the bus within 40 m of the stop (the radius arrival
+  inference uses for a dwell), the wait is as long as they show: 83 of 508 stops.
+- Otherwise it is an estimate of 8 seconds, cut to as little as 3 where the next ping
+  needs the time, and the card says it is estimated.
+- Where the pings leave no time for even that, the bus does not stop and the card says
+  "Passing stop": 96 of 508.
+
+**The curve between.** A monotone cubic (Fritsch and Carlson) goes through every kept ping
+and every pause. An ordinary cubic can overshoot, which would show the bus reversing. Pings
+beside a stopped bus are replaced by the pause, so there the bus can be up to about 40 m
+from a raw report, and rarely more.
+
+**Not real.** The bays. OSM does not say which stops have one, and many are a sign beside an
+ordinary lane. Freeway stops, bridges and stops at a corner get none. The stop sign is moved
+to the bay's kerb.
+
+**Rejected.** A fixed 8 seconds everywhere: it erased waits of a minute that the pings
+show. Moving the arrival to make room: arrivals are the ground truth this project scores.
+Holding the bus and then jumping it forward: honest about position, ugly to watch.
+
+**In an interview.** "Smoothing had hidden the stops. I used the recorded wait where one
+exists, labelled the estimate where it does not, and showed no stop where the data rules it
+out."

@@ -14,9 +14,9 @@ import {
 import { MODEL_CREDIT } from './credits';
 import { aimAt } from './camera';
 import { heightsFor } from './elevation';
-import { busOffset, lanePoint, signalsAlong, toLocal, toLonLat } from './lanes';
+import { BAY_DEPTH, LANE_WIDTH, lanePoint, signalsAlong, toLocal, toLonLat } from './lanes';
 import type { CarPose } from './cars';
-import { nextStopIndex, type DriveModel, type DriveRoad } from './model';
+import { busLeft, nextStopIndex, type DriveModel, type DriveRoad } from './model';
 import { exitSigns } from './signs';
 import { BUS_LENGTH_M, Traffic, type BusState } from './traffic';
 import type { DriveScene, ScenePoint, TurnSign } from './scene';
@@ -28,6 +28,11 @@ const PITCH = 69;
 // with speed to show more road. Zoom is a log scale, so this is about 2x in distance.
 const ZOOM_STOPPED = 20.3;
 const ZOOM_FAST = 19.2;
+/** Added while the bus stands at a stop. */
+const ZOOM_AT_STOP = 0.35;
+/** Long enough that the camera does not pump in and out with every change of speed. */
+const PACE_WINDOW_MS = 14_000;
+const STOP_GLOW_METRES = 220;
 const FAST_MPS = 29; // 65 mph
 const ZOOM_TAU_MS = 1200;
 // How quickly the camera swings to the bus's heading. A time constant, so the
@@ -124,6 +129,12 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
     instance.on('load', () => {
       instance.resize();
       applyPadding();
+      // Open, the credits would cover a phone's playback controls. The (i) opens them.
+      if (instance.getContainer().clientWidth <= NARROW_PX)
+        instance
+          .getContainer()
+          .querySelector('.maplibregl-ctrl-attrib')
+          ?.classList.remove('maplibregl-compact-show');
 
       // The look lives in driveStyle.ts: the basemap is hidden and the roads,
       // buildings and ground are redrawn from its tiles.
@@ -279,7 +290,7 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
     distance: number,
     place: (d: number, left: number, oncoming: boolean) => ScenePoint,
   ): CarPose[] => {
-    const left = (d: number) => busOffset(r.corridor, r.turns, m.stops, d);
+    const left = (d: number) => busLeft(r, m, d);
     const v = distanceAt(m.track, t + 500) - distanceAt(m.track, t - 500);
     const bus: BusState = {
       s: distance,
@@ -324,9 +335,14 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
 
     const { corridor, turns } = r;
     const distance = distanceAt(m.track, t);
-    const placeAt = (d: number) =>
-      lanePoint(corridor, d, busOffset(corridor, turns, m.stops, d));
+    const placeAt = (d: number) => lanePoint(corridor, d, busLeft(r, m, d));
     const here = placeAt(distance);
+    // Its own direction, which differs from the road's while it moves sideways.
+    const [tail, nose] = [placeAt(distance - 4), placeAt(distance + 4)];
+    const facing =
+      Math.hypot(nose.x - tail.x, nose.y - tail.y) > 1
+        ? (Math.atan2(nose.x - tail.x, nose.y - tail.y) * 180) / Math.PI
+        : here.heading;
     const [lon, lat] = toLonLat(corridor.frame, here.x, here.y);
 
     const fresh = camBearing.current === null || dtMs >= 1e5;
@@ -337,8 +353,15 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
           here.heading,
           1 - Math.exp(-dtMs / BEARING_TAU_MS),
         );
-    const pace = Math.max(0, Math.min(1, speedAt(m.track, t) / FAST_MPS));
-    const zoom = ZOOM_STOPPED + (ZOOM_FAST - ZOOM_STOPPED) * pace;
+    const next = nextStopIndex(m.stops, t);
+    const last = next === -1 ? m.stops.length - 1 : next - 1;
+    const atStop = t < (m.stops[last]?.pause?.to ?? 0);
+    const ahead = next >= 0 && m.stops[next]!.distance - distance < STOP_GLOW_METRES;
+    const stop = atStop ? last : ahead ? next : -1;
+
+    const pace = Math.max(0, Math.min(1, speedAt(m.track, t, PACE_WINDOW_MS) / FAST_MPS));
+    const zoom =
+      ZOOM_STOPPED + (ZOOM_FAST - ZOOM_STOPPED) * pace + (atStop ? ZOOM_AT_STOP : 0);
     camZoom.current +=
       (zoom - camZoom.current) * (fresh ? 1 : 1 - Math.exp(-dtMs / ZOOM_TAU_MS));
 
@@ -347,7 +370,7 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
         const p = lanePoint(corridor, d, left, oncoming);
         return { ...p, x: p.x - here.x, y: p.y - here.y };
       };
-      const relative = (d: number) => relativeTo(d, busOffset(corridor, turns, m.stops, d));
+      const relative = (d: number) => relativeTo(d, busLeft(r, m, d));
       const ribbon: ScenePoint[] = [];
       const end = Math.min(corridor.length, distance + RIBBON_METRES);
       for (let d = distance + 4; d <= end; d += RIBBON_STEP) ribbon.push(relative(d));
@@ -379,8 +402,10 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
         z: here.z,
         slope: here.slope,
         jumped: fresh,
-        heading: here.heading,
+        heading: facing,
         trolley,
+        stop,
+        atStop,
         ribbon,
         turn,
         cars: poses,
@@ -403,7 +428,6 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
     );
     instance.jumpTo({ ...view, zoom: aim.zoom, center: [aim.center[0], aim.center[1]] });
 
-    const next = nextStopIndex(m.stops, t);
     const nextSeq = next >= 0 ? m.stops[next]!.seq : -1;
     if (nextSeq !== shownNext.current) {
       shownNext.current = nextSeq;
@@ -459,11 +483,20 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
       signals: signalsAlong(corridor, points('signal')),
       stops: model.stops.map((s) => {
         const [x, y] = toLocal(corridor.frame, [s.lon, s.lat]);
-        return { ...lanePoint(corridor, s.distance), x, y };
+        // Beside its bay if it has one, by the front door. Otherwise where it really is.
+        return road.bays.includes(s.distance)
+          ? lanePoint(corridor, s.distance + 6, -(LANE_WIDTH / 2 + BAY_DEPTH + 1.3))
+          : { ...lanePoint(corridor, s.distance), x, y };
       }),
     });
+    scene.current.setStops(
+      model.stops.map((s) => ({
+        at: (along, left) => lanePoint(corridor, s.distance + along, left),
+        paved: road.bays.includes(s.distance),
+      })),
+    );
     // The flat dots these replace.
-    for (const id of ['drive-tree', 'drive-signal'])
+    for (const id of ['drive-tree', 'drive-signal', 'stops-ring', 'stops-next'])
       if (map.current?.getLayer(id))
         map.current.setLayoutProperty(id, 'visibility', 'none');
     if (lastArgs.current) updateRef.current(lastArgs.current[0], 0);
@@ -489,7 +522,7 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
     const lines: [number, number][][] = [[]];
     if (corridor && model)
       for (let d = 0; d < corridor.length; d += 5) {
-        const p = lanePoint(corridor, d, busOffset(corridor, road.turns, model.stops, d));
+        const p = lanePoint(corridor, d, busLeft(road, model, d));
         if (!has3d || p.z < 0.3) lines.at(-1)!.push(toLonLat(corridor.frame, p.x, p.y));
         else if (lines.at(-1)!.length > 0) lines.push([]);
       }

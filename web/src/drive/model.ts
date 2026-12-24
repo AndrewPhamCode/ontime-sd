@@ -7,9 +7,20 @@ import {
   type LonLat,
   type Track,
 } from '../lib/replay';
-import { matchRoads, type Road, type RoadProfile } from '../lib/roads';
+import { matchRoads, roadAt, type Road, type RoadProfile } from '../lib/roads';
+import { addPauses, type Pause } from './dwell';
 import { heightsFor } from './elevation';
-import { buildCorridor, findTurns, type Corridor, type Turn } from './lanes';
+import {
+  BAY,
+  BAY_DEPTH,
+  bayAt,
+  buildCorridor,
+  busOffset,
+  findTurns,
+  lanePoint,
+  type Corridor,
+  type Turn,
+} from './lanes';
 
 export interface DriveStop {
   seq: number;
@@ -20,6 +31,8 @@ export interface DriveStop {
   arrivedAt: number;
   /** Distance along the road, metres. */
   distance: number;
+  /** When the bus is drawn standing here. Null where the pings leave no time for it. */
+  pause: Pause | null;
   mts: { predictedAt: number; errorSeconds: number } | null;
   lgbm: { predictedAt: number; errorSeconds: number } | null;
 }
@@ -59,11 +72,14 @@ export function buildDriveModel(trip: ReplayTrip): DriveModel {
       lat: s.lat,
       arrivedAt: Date.parse(s.arrived_at),
       distance,
+      pause: null as Pause | null,
       mts: eta(s.mts),
       lgbm: eta(s.lgbm),
     };
   });
-  return { track, stops };
+  const paused = addPauses(track, stops);
+  stops.forEach((s, i) => (s.pause = paused.pauses[i]!));
+  return { track: paused.track, stops };
 }
 
 /** Index of the first stop the bus has not yet reached at time t, or -1 once it
@@ -72,11 +88,28 @@ export function nextStopIndex(stops: readonly DriveStop[], t: number): number {
   return stops.findIndex((s) => s.arrivedAt > t);
 }
 
+/** The stop the bus is at, for the card. A pause is over in a blink at 30x, so it counts
+ *  for at least `hold` of replay time from the arrival, and the latest stop wins. */
+export function stopAt(
+  stops: readonly DriveStop[],
+  t: number,
+  hold: number,
+): DriveStop | null {
+  for (let i = stops.length - 1; i >= 0; i -= 1) {
+    const s = stops[i]!;
+    if (s.arrivedAt > t) continue;
+    return t < Math.max(s.pause?.to ?? 0, s.arrivedAt + hold) ? s : null;
+  }
+  return null;
+}
+
 /** The road a trip runs on: what the sign, the ribbon and the camera read. */
 export interface DriveRoad {
   profile: RoadProfile | null;
   corridor: Corridor;
   turns: Turn[];
+  /** Distances of the stops where the bus pulls over. */
+  bays: number[];
 }
 
 /** `roads` is null for a trolley, which runs on its own track: no limit, no lanes. */
@@ -86,9 +119,33 @@ export function buildDriveRoad(
 ): DriveRoad {
   const { path } = model.track;
   const profile = roads && roads.length > 0 ? matchRoads(path, roads) : null;
-  return {
-    profile,
-    corridor: buildCorridor(path, profile, roads ? heightsFor(roads) : null),
-    turns: roads ? findTurns(path, profile) : [],
-  };
+  const corridor = buildCorridor(path, profile, roads ? heightsFor(roads) : null);
+  const turns = roads ? findTurns(path, profile) : [];
+  const bays = model.stops
+    .filter((s) => {
+      const road = profile && roadAt(profile, s.distance)?.road;
+      // Not on a freeway or a bridge, and not where the bay would run into a corner.
+      return (
+        s.pause !== null &&
+        road &&
+        !/^(motorway|trunk)/.test(road.class) &&
+        lanePoint(corridor, s.distance).z < 0.3 &&
+        !turns.some(
+          (t) =>
+            t.distance > s.distance - BAY.before - 8 &&
+            t.distance < s.distance + BAY.after + 14,
+        )
+      );
+    })
+    .map((s) => s.distance);
+  return { profile, corridor, turns, bays };
+}
+
+/** Metres left of the rightmost lane that the bus is drawn: over for a left turn, and
+ *  negative, to the right, in a bay. */
+export function busLeft(road: DriveRoad, model: DriveModel, distance: number): number {
+  return (
+    busOffset(road.corridor, road.turns, model.stops, distance) -
+    BAY_DEPTH * bayAt(road.bays, distance)
+  );
 }

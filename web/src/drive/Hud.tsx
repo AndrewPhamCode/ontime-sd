@@ -2,7 +2,13 @@ import type { ReplayTripSummary } from '../api/client';
 import { formatSignedMinutes } from '../lib/format';
 import { distanceAt, speedAt } from '../lib/replay';
 import { describeRoad, limitAt, roadAt } from '../lib/roads';
-import { nextStopIndex, type DriveModel, type DriveRoad } from './model';
+import {
+  nextStopIndex,
+  stopAt,
+  type DriveModel,
+  type DriveRoad,
+  type DriveStop,
+} from './model';
 import { SPEEDS, type Replay } from './useReplay';
 
 const MPH_PER_MPS = 2.23694;
@@ -49,6 +55,9 @@ interface Props {
   onTraffic: (on: boolean) => void;
 }
 
+/** How long the card stays on a stop, in real time, however fast the replay runs. */
+const HOLD_MS = 1500;
+
 export function Hud({
   trips,
   current,
@@ -69,7 +78,7 @@ export function Hud({
       ? stops[(next < 0 ? stops.length : next) - 1]
       : null;
 
-  const mph = track ? Math.max(0, speedAt(track, t) * MPH_PER_MPS) : 0;
+  const mph = track ? Math.max(0, speedAt(track, t, 3000) * MPH_PER_MPS) : 0;
   const distance = track ? distanceAt(track, t) : 0;
   const limit = road?.profile ? limitAt(road.profile, distance) : null;
   const under = road?.profile ? roadAt(road.profile, distance) : null;
@@ -77,6 +86,7 @@ export function Hud({
   const turn = road?.turns.find((x) => x.distance > distance) ?? null;
   const toTurn = turn ? turn.distance - distance : Infinity;
   const toNext = track && nextStop ? Math.max(0, nextStop.distance - distance) : 0;
+  const at = stopAt(stops, t, HOLD_MS * replay.speed);
   const span = track ? Math.max(1, track.end - track.start) : 1;
   const route = current?.route_short_name ?? current?.route_id ?? '';
 
@@ -122,62 +132,66 @@ export function Hud({
         </div>
       ) : null}
 
-      <div className="drive-next">
-        {nextStop ? (
+      <div className="drive-next" data-at-stop={at ? '' : undefined}>
+        {at ? (
           <>
-            <small>Next stop · {formatDistance(toNext)}</small>
-            <strong>{nextStop.name}</strong>
-            <div className="drive-eta">
-              <div>
-                <small>MTS said</small>
-                <b>
-                  {nextStop.mts ? clock.format(nextStop.mts.predictedAt) : 'no prediction'}
-                </b>
-              </div>
-              <div>
-                <small>We said</small>
-                <b>
-                  {nextStop.lgbm
-                    ? clock.format(nextStop.lgbm.predictedAt)
-                    : 'no prediction'}
-                </b>
-              </div>
-            </div>
+            <small>{at.pause ? 'At stop' : 'Passing stop'}</small>
+            <strong>{at.name}</strong>
+            <small>Arrived {clock.format(at.arrivedAt)}</small>
+            <Errors stop={at} />
             <small className="drive-foot">
-              Predictions made 5 minutes before the bus arrived.
+              {!at.pause
+                ? 'The position reports leave no time for a stop here.'
+                : at.pause.recorded
+                  ? 'Arrival and wait are both recorded.'
+                  : 'Arrival time is recorded. The pause is estimated.'}
             </small>
+            {nextStop ? <small>Next: {nextStop.name}</small> : null}
           </>
-        ) : !track ? (
-          <small>Loading trip…</small>
         ) : (
           <>
-            <small>Trip complete</small>
-            <strong>{stops.length} stops</strong>
+            {nextStop ? (
+              <>
+                <small>Next stop · {formatDistance(toNext)}</small>
+                <strong>{nextStop.name}</strong>
+                <div className="drive-eta">
+                  <div>
+                    <small>MTS said</small>
+                    <b>
+                      {nextStop.mts
+                        ? clock.format(nextStop.mts.predictedAt)
+                        : 'no prediction'}
+                    </b>
+                  </div>
+                  <div>
+                    <small>We said</small>
+                    <b>
+                      {nextStop.lgbm
+                        ? clock.format(nextStop.lgbm.predictedAt)
+                        : 'no prediction'}
+                    </b>
+                  </div>
+                </div>
+                <small className="drive-foot">
+                  Predictions made 5 minutes before the bus arrived.
+                </small>
+              </>
+            ) : !track ? (
+              <small>Loading trip…</small>
+            ) : (
+              <>
+                <small>Trip complete</small>
+                <strong>{stops.length} stops</strong>
+              </>
+            )}
+            {lastStop ? (
+              <div className="drive-result">
+                <small>Just served: {lastStop.name}</small>
+                <Errors stop={lastStop} />
+              </div>
+            ) : null}
           </>
         )}
-        {lastStop ? (
-          <div className="drive-result">
-            <small>Just served: {lastStop.name}</small>
-            <div className="drive-eta">
-              <div>
-                <small>MTS off by</small>
-                <b>
-                  {lastStop.mts
-                    ? `${formatSignedMinutes(lastStop.mts.errorSeconds)} min`
-                    : 'n/a'}
-                </b>
-              </div>
-              <div>
-                <small>We were off by</small>
-                <b className={winner(lastStop) === 'lgbm' ? 'win' : undefined}>
-                  {lastStop.lgbm
-                    ? `${formatSignedMinutes(lastStop.lgbm.errorSeconds)} min`
-                    : 'n/a'}
-                </b>
-              </div>
-            </div>
-          </div>
-        ) : null}
       </div>
 
       {traffic !== null ? (
@@ -255,6 +269,24 @@ export function Hud({
         </select>
       </div>
     </>
+  );
+}
+
+/** How far off each prediction was at a stop. */
+function Errors({ stop }: { stop: DriveStop }) {
+  return (
+    <div className="drive-eta">
+      <div>
+        <small>MTS off by</small>
+        <b>{stop.mts ? `${formatSignedMinutes(stop.mts.errorSeconds)} min` : 'n/a'}</b>
+      </div>
+      <div>
+        <small>We were off by</small>
+        <b className={winner(stop) === 'lgbm' ? 'win' : undefined}>
+          {stop.lgbm ? `${formatSignedMinutes(stop.lgbm.errorSeconds)} min` : 'n/a'}
+        </b>
+      </div>
+    </div>
   );
 }
 

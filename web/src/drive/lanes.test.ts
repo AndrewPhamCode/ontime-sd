@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { buildPath, type LonLat } from '../lib/replay';
 import { matchRoads, type Road } from '../lib/roads';
 import {
+  BAY,
   LANE_WIDTH,
+  bayAt,
   buildCorridor,
   busOffset,
   findTurns,
@@ -155,5 +157,18 @@ describe('signalsAlong', () => {
     expect(found).toHaveLength(1);
     expect(found[0]!.x).toBeGreaterThan(2 * LANE_WIDTH);
     expect(Math.abs(found[0]!.y - 300)).toBeLessThan(15);
+  });
+});
+
+describe('bayAt', () => {
+  it('is all the way over at the stop and back in the lane well clear of it', () => {
+    expect(bayAt([500], 500)).toBe(1);
+    expect(bayAt([500], 500 - BAY.before - BAY.taperIn)).toBe(0);
+    expect(bayAt([500], 500 + BAY.after + BAY.taperOut)).toBe(0);
+    expect(bayAt([], 500)).toBe(0);
+  });
+  it('moves over smoothly', () => {
+    for (let d = 440; d < 560; d += 1)
+      expect(Math.abs(bayAt([500], d + 1) - bayAt([500], d))).toBeLessThan(0.07);
   });
 });
