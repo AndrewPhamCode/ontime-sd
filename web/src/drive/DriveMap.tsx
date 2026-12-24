@@ -4,8 +4,14 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import { ICON_MTS_BUS, ICON_MTS_TROLLEY, registerVehicleArt } from './vehicleArt';
 import { distanceAt, smoothBearing, speedAt } from '../lib/replay';
 import type { Road } from '../lib/roads';
-import { addRoads, addStreetFurniture, applyDriveStyle, metres } from './driveStyle';
-import { busOffset, lanePoint, toLonLat } from './lanes';
+import {
+  addRoads,
+  addStreetFurniture,
+  applyDriveStyle,
+  metres,
+  paletteFor,
+} from './driveStyle';
+import { busOffset, lanePoint, signalsAlong, toLocal, toLonLat } from './lanes';
 import type { CarPose } from './cars';
 import { nextStopIndex, type DriveModel, type DriveRoad } from './model';
 import { BUS_LENGTH_M, Traffic, type BusState } from './traffic';
@@ -13,11 +19,11 @@ import type { DriveScene, ScenePoint, TurnSign } from './scene';
 
 const BASEMAP = 'https://tiles.openfreemap.org/styles/dark';
 
-const PITCH = 68;
+const PITCH = 69;
 // Close enough at rest that a true-size bus fills its lane on screen, pulling back
 // with speed to show more road. Zoom is a log scale, so this is about 2x in distance.
-const ZOOM_STOPPED = 19.9;
-const ZOOM_FAST = 18.9;
+const ZOOM_STOPPED = 20.3;
+const ZOOM_FAST = 19.2;
 const FAST_MPS = 29; // 65 mph
 const ZOOM_TAU_MS = 1200;
 // How quickly the camera swings to the bus's heading. A time constant, so the
@@ -26,13 +32,15 @@ const BEARING_TAU_MS = 450;
 // Where the bus sits on screen: the fraction of the height reserved above the
 // centre. Pushes the bus into the lower third so the road ahead fills the view.
 const LOOK_AHEAD = 0.38;
+// On a phone the next stop card covers the lower third, so the bus sits higher.
+const LOOK_AHEAD_NARROW = 0;
+const NARROW_PX = 760;
 
 const RIBBON_METRES = 150;
 const RIBBON_STEP = 2;
 const TURN_SIGN_METRES = 140;
 // A frame is capped at 100 ms and playback at 30x, so a longer jump is a seek.
 const MAX_CATCH_UP_SECONDS = 4;
-const ROUTE_COLOR = 'rgba(77, 163, 255, 0.3)';
 
 export interface DriveMapHandle {
   update: (t: number, dtMs: number) => void;
@@ -46,18 +54,26 @@ interface Props {
   trolley: boolean;
   /** Draw simulated cars around the bus. */
   traffic: boolean;
+  /** Daylight or night. Fixed for the life of the map: change `key` to switch. */
+  day: boolean;
+  /** The current replay time, for a map made part way through a trip. */
+  now: () => number;
 }
 
 /** The cinematic map: dark basemap, extruded buildings, a glowing route, and a
  *  camera that chases the bus. It owns no playback state. The clock calls
  *  `update(t)` every frame and everything here follows from that one number. */
 export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
-  { model, road, roads, trolley, traffic },
+  { model, road, roads, trolley, traffic, day, now },
   handle,
 ) {
   const container = useRef<HTMLDivElement | null>(null);
   const map = useRef<maplibregl.Map | null>(null);
   const [ready, setReady] = useState(false);
+
+  const [has3d, setHas3d] = useState(false);
+  const [furniture, setFurniture] = useState<GeoJSON.FeatureCollection | null>(null);
+  const palette = paletteFor(day);
 
   const modelRef = useRef(model);
   modelRef.current = model;
@@ -90,7 +106,11 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
 
     const applyPadding = () => {
       instance.setPadding({
-        top: instance.getContainer().clientHeight * LOOK_AHEAD,
+        top:
+          instance.getContainer().clientHeight *
+          (instance.getContainer().clientWidth <= NARROW_PX
+            ? LOOK_AHEAD_NARROW
+            : LOOK_AHEAD),
         right: 0,
         bottom: 0,
         left: 0,
@@ -103,8 +123,10 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
 
       // The look lives in driveStyle.ts: the basemap is hidden and the roads,
       // buildings and ground are redrawn from its tiles.
-      applyDriveStyle(instance);
-      void addStreetFurniture(instance, 'buildings-3d');
+      applyDriveStyle(instance, palette);
+      void addStreetFurniture(instance, 'buildings-3d').then((data) => {
+        if (map.current === instance) setFurniture(data);
+      });
 
       registerVehicleArt(instance);
 
@@ -120,7 +142,7 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
           type: 'line',
           source: 'route',
           layout: { 'line-cap': 'round', 'line-join': 'round' },
-          paint: { 'line-width': metres(2.3), 'line-color': ROUTE_COLOR },
+          paint: { 'line-width': metres(2.3), 'line-color': palette.route },
         },
         'buildings-3d',
       );
@@ -169,8 +191,8 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
           'text-optional': true,
         },
         paint: {
-          'text-color': '#cfe6ff',
-          'text-halo-color': '#0b1019',
+          'text-color': palette.label,
+          'text-halo-color': palette.labelHalo,
           'text-halo-width': 1.6,
         },
       });
@@ -210,12 +232,13 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
         import('./scene')
           .then(({ createDriveScene }) => {
             if (map.current !== instance) return;
-            const created = createDriveScene();
+            const created = createDriveScene(day);
             instance.addLayer(created.layer as unknown as maplibregl.CustomLayerInterface);
             scene.current = created;
+            setHas3d(true);
             for (const id of ['bus', 'trolley'])
               instance.setLayoutProperty(id, 'visibility', 'none');
-            const [t, dt] = lastArgs.current ?? [0, 1e6];
+            const [t, dt] = lastArgs.current ?? [now(), 1e6];
             updateRef.current(t, dt);
           })
           .catch((cause: unknown) => {
@@ -229,7 +252,9 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
 
     const observer = new ResizeObserver(() => {
       instance.resize();
-      if (instance.loaded()) applyPadding();
+      // Not gated on loaded(): during playback tiles are always arriving, so it is
+      // rarely true, and the camera would keep the old window's framing.
+      applyPadding();
     });
     observer.observe(container.current);
     map.current = instance;
@@ -343,6 +368,8 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
       scene.current.update({
         lon,
         lat,
+        x: here.x,
+        y: here.y,
         heading: here.heading,
         trolley,
         ribbon,
@@ -383,6 +410,35 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
     if (lastArgs.current) updateRef.current(lastArgs.current[0], 0);
   }, [traffic]);
 
+  // Stand the trees, signals and stop signs up once the scene, the trip and the file
+  // have all arrived, in whichever order.
+  useEffect(() => {
+    if (!has3d || !scene.current || !road || !model) return;
+    const { corridor } = road;
+    const points = (kind: string) =>
+      (furniture?.features ?? [])
+        .filter((f) => f.properties?.['kind'] === kind)
+        .map((f) =>
+          toLocal(
+            corridor.frame,
+            (f.geometry as GeoJSON.Point).coordinates as [number, number],
+          ),
+        );
+    scene.current.setScenery({
+      trees: points('tree'),
+      signals: signalsAlong(corridor, points('signal')),
+      stops: model.stops.map((s) => {
+        const [x, y] = toLocal(corridor.frame, [s.lon, s.lat]);
+        return { x, y, heading: lanePoint(corridor, s.distance).heading };
+      }),
+    });
+    // The flat dots these replace.
+    for (const id of ['drive-tree', 'drive-signal'])
+      if (map.current?.getLayer(id))
+        map.current.setLayoutProperty(id, 'visibility', 'none');
+    if (lastArgs.current) updateRef.current(lastArgs.current[0], 0);
+  }, [has3d, furniture, model, road]);
+
   // New trip: load its road and stops, then put the camera at the start.
   useEffect(() => {
     const instance = map.current;
@@ -413,12 +469,12 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
 
     camBearing.current = null;
     shownNext.current = -2;
-    const [t, dt] = lastArgs.current ?? [model?.track.start ?? 0, 1e6];
+    const [t, dt] = lastArgs.current ?? [now(), 1e6];
     updateRef.current(t, dt);
   }, [model, road, ready]);
 
   useEffect(() => {
-    if (map.current && ready && roads) addRoads(map.current, roads, 'route-line');
+    if (map.current && ready && roads) addRoads(map.current, roads, 'route-line', palette);
   }, [roads, ready]);
 
   return (

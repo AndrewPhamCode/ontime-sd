@@ -8,6 +8,7 @@ import {
   findTurns,
   frameAt,
   lanePoint,
+  signalsAlong,
   splitLanes,
   toLonLat,
 } from './lanes';
@@ -122,5 +123,37 @@ describe('turns', () => {
     expect(busOffset(c, turns, [], 280)).toBeCloseTo(LANE_WIDTH, 2);
     expect(busOffset(c, turns, [{ distance: 240 }], 240)).toBe(0);
     expect(busOffset(c, turns, [], 450)).toBe(0);
+  });
+});
+
+describe('busOffset where a turn pocket opens', () => {
+  it('stays out of the oncoming lanes until the pocket is there', () => {
+    const { c, path } = corridor(
+      [at(0, 0), at(0, 300), at(-300, 300)],
+      [
+        road(1, [at(0, 0), at(0, 240)], { lanes: 2 }),
+        road(2, [at(0, 240), at(0, 300)], { lanes: 4 }),
+        road(3, [at(0, 300), at(-300, 300)], { lanes: 4 }),
+      ],
+    );
+    const turns = findTurns(path, null);
+    for (let d = 0; d < 230; d += 5) expect(busOffset(c, turns, [], d)).toBe(0);
+    expect(busOffset(c, turns, [], 285)).toBeGreaterThan(LANE_WIDTH * 0.8);
+  });
+});
+
+describe('signalsAlong', () => {
+  it('stands one pole per junction at the right kerb, and skips other streets', () => {
+    const street = [at(0, 0), at(0, 600)];
+    const { c } = corridor(street, [road(1, street, { lanes: 4 })]);
+    // Two points for one junction, and one on a parallel street.
+    const found = signalsAlong(c, [
+      [0, 300],
+      [0, 312],
+      [80, 300],
+    ]);
+    expect(found).toHaveLength(1);
+    expect(found[0]!.x).toBeGreaterThan(2 * LANE_WIDTH);
+    expect(Math.abs(found[0]!.y - 300)).toBeLessThan(15);
   });
 });

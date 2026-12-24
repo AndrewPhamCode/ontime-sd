@@ -12,16 +12,74 @@ import type maplibregl from 'maplibre-gl';
 import type { Road } from '../lib/roads';
 import { roadFeatures } from './roadMarkings';
 
-export const GROUND = '#0c0f13';
+export interface Palette {
+  ground: string;
+  sky: string;
+  horizon: string;
+  fog: string;
+  water: string;
+  grass: string;
+  wood: string;
+  road: string;
+  roadEdge: string;
+  marking: string;
+  centreLine: string;
+  rail: string;
+  /** Low, middling and tall buildings. */
+  buildings: [string, string, string];
+  buildingEdge: string;
+  route: string;
+  label: string;
+  labelHalo: string;
+  light: { color: string; intensity: number };
+}
 
-const WATER = '#0d2231';
-const GRASS = '#10201a';
-const WOOD = '#0e1b16';
-const ROAD_FILL = '#2b3038';
-const ROAD_EDGE = '#454c57';
-const MARKING = 'rgba(214, 222, 234, 0.6)';
-const CENTRE_LINE = '#d9a92e';
-const RAIL = '#6a7380';
+/** The instrument cluster look, for the dark theme. */
+const NIGHT: Palette = {
+  ground: '#0c0f13',
+  sky: '#0c0f13',
+  horizon: '#0c0f13',
+  fog: '#0c0f13',
+  water: '#0d2231',
+  grass: '#10201a',
+  wood: '#0e1b16',
+  road: '#2b3038',
+  roadEdge: '#454c57',
+  marking: 'rgba(214, 222, 234, 0.6)',
+  centreLine: '#d9a92e',
+  rail: '#6a7380',
+  buildings: ['#3b414b', '#525a67', '#7b8798'],
+  buildingEdge: 'rgba(190, 205, 225, 0.28)',
+  route: 'rgba(77, 163, 255, 0.3)',
+  label: '#cfe6ff',
+  labelHalo: '#0b1019',
+  light: { color: '#ffffff', intensity: 0.55 },
+};
+
+/** Daylight: dry San Diego ground, pale kerbs, stucco buildings, a hazy horizon. */
+const DAY: Palette = {
+  ground: '#b5b3a2',
+  sky: 'rgba(0, 0, 0, 0)',
+  horizon: '#dbe7ee',
+  fog: '#d5dfe3',
+  water: '#5f97b8',
+  grass: '#8da368',
+  wood: '#71895a',
+  road: '#54585e',
+  roadEdge: '#cbc7bc',
+  marking: 'rgba(255, 255, 255, 0.92)',
+  centreLine: '#e8b22c',
+  rail: '#857c70',
+  buildings: ['#d9d5cd', '#cdcbc6', '#b4bfc9'],
+  // The outlines lie on the ground and show through a pale wall as stray lines.
+  buildingEdge: 'rgba(0, 0, 0, 0)',
+  route: 'rgba(40, 116, 255, 0.35)',
+  label: '#14202e',
+  labelHalo: 'rgba(255, 255, 255, 0.9)',
+  light: { color: '#ffffff', intensity: 0.38 },
+};
+
+export const paletteFor = (day: boolean): Palette => (day ? DAY : NIGHT);
 
 /** Pixels per metre at zoom z at San Diego's latitude. At zoom 0 a 512 px world
  *  spans the circumference; a pixel is that, times cos(latitude), over 512. Each
@@ -76,7 +134,12 @@ function metresOf(property: string, extra = 0): maplibregl.ExpressionSpecificati
 
 /** Roads along the routes at their real width, with a line between every lane. Drawn
  *  over the basemap's roads, which know a road's class but not its lanes. */
-export function addRoads(map: maplibregl.Map, roads: readonly Road[], before: string) {
+export function addRoads(
+  map: maplibregl.Map,
+  roads: readonly Road[],
+  before: string,
+  palette: Palette,
+) {
   if (roads.length === 0 || !map.getStyle() || map.getSource('drive-roads')) return;
   map.addSource('drive-roads', { type: 'geojson', data: roadFeatures(roads) });
   // The basemap's own markings are placed by class and would show through as extras.
@@ -88,8 +151,8 @@ export function addRoads(map: maplibregl.Map, roads: readonly Road[], before: st
     k,
   ];
   for (const [id, extra, color] of [
-    ['drive-surface-edge', 2.2, ROAD_EDGE],
-    ['drive-surface', 1, ROAD_FILL],
+    ['drive-surface-edge', 2.2, palette.roadEdge],
+    ['drive-surface', 1, palette.road],
   ] as const) {
     map.addLayer(
       {
@@ -104,9 +167,9 @@ export function addRoads(map: maplibregl.Map, roads: readonly Road[], before: st
     );
   }
   for (const [name, color, width, dash] of [
-    ['dash', MARKING, 0.16, [19, 38]],
-    ['edge', MARKING, 0.16, null],
-    ['centre', CENTRE_LINE, 0.3, null],
+    ['dash', palette.marking, 0.16, [19, 38]],
+    ['edge', palette.marking, 0.16, null],
+    ['centre', palette.centreLine, 0.3, null],
   ] as const) {
     map.addLayer(
       {
@@ -128,7 +191,7 @@ export function addRoads(map: maplibregl.Map, roads: readonly Road[], before: st
   }
 }
 
-export function applyDriveStyle(map: maplibregl.Map): void {
+export function applyDriveStyle(map: maplibregl.Map, palette: Palette): void {
   const style = map.getStyle();
   const vector = Object.entries(style.sources).find(([, s]) => s.type === 'vector');
   // The basemap is hidden, never removed: removing layers that other layers
@@ -136,7 +199,7 @@ export function applyDriveStyle(map: maplibregl.Map): void {
   const before = style.layers.find((l) => l.type === 'symbol')?.id;
   for (const layer of style.layers) {
     if (layer.type === 'background') {
-      map.setPaintProperty(layer.id, 'background-color', GROUND);
+      map.setPaintProperty(layer.id, 'background-color', palette.ground);
     } else {
       map.setLayoutProperty(layer.id, 'visibility', 'none');
     }
@@ -156,10 +219,10 @@ export function applyDriveStyle(map: maplibregl.Map): void {
           'match',
           ['get', 'class'],
           ['wood', 'forest'],
-          WOOD,
+          palette.wood,
           ['grass', 'farmland'],
-          GRASS,
-          GROUND,
+          palette.grass,
+          palette.ground,
         ],
         'fill-opacity': 0.9,
       },
@@ -172,7 +235,7 @@ export function applyDriveStyle(map: maplibregl.Map): void {
       type: 'fill',
       source,
       'source-layer': 'park',
-      paint: { 'fill-color': GRASS, 'fill-opacity': 0.9 },
+      paint: { 'fill-color': palette.grass, 'fill-opacity': 0.9 },
     },
     before,
   );
@@ -182,7 +245,7 @@ export function applyDriveStyle(map: maplibregl.Map): void {
       type: 'fill',
       source,
       'source-layer': 'water',
-      paint: { 'fill-color': WATER },
+      paint: { 'fill-color': palette.water },
     },
     before,
   );
@@ -197,7 +260,11 @@ export function applyDriveStyle(map: maplibregl.Map): void {
       'source-layer': 'transportation',
       filter: inClasses(['rail', 'transit']),
       layout: { 'line-cap': 'butt', 'line-join': 'round' },
-      paint: { 'line-color': RAIL, 'line-width': metres(2.4), 'line-opacity': 0.85 },
+      paint: {
+        'line-color': palette.rail,
+        'line-width': metres(2.4),
+        'line-opacity': 0.85,
+      },
     },
     before,
   );
@@ -214,7 +281,10 @@ export function applyDriveStyle(map: maplibregl.Map): void {
         'source-layer': 'transportation',
         filter: inClasses(road.classes),
         layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: { 'line-color': ROAD_EDGE, 'line-width': metres(road.width + EDGE_EXTRA) },
+        paint: {
+          'line-color': palette.roadEdge,
+          'line-width': metres(road.width + EDGE_EXTRA),
+        },
       },
       before,
     );
@@ -228,7 +298,7 @@ export function applyDriveStyle(map: maplibregl.Map): void {
         'source-layer': 'transportation',
         filter: inClasses(road.classes),
         layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: { 'line-color': ROAD_FILL, 'line-width': metres(road.width) },
+        paint: { 'line-color': palette.road, 'line-width': metres(road.width) },
       },
       before,
     );
@@ -245,7 +315,7 @@ export function applyDriveStyle(map: maplibregl.Map): void {
       minzoom: 15,
       filter: inClasses(['motorway', 'trunk', 'primary', 'secondary', 'tertiary']),
       paint: {
-        'line-color': MARKING,
+        'line-color': palette.marking,
         'line-width': metres(0.35),
         'line-dasharray': [5, 7],
       },
@@ -263,7 +333,7 @@ export function applyDriveStyle(map: maplibregl.Map): void {
         filter: inClasses(['motorway', 'trunk', 'primary']),
         layout: { 'line-join': 'round' },
         paint: {
-          'line-color': MARKING,
+          'line-color': palette.marking,
           'line-width': metres(0.3),
           'line-offset': metres(side * (ROADS[0]!.width / 2 - 0.9)),
           'line-opacity': 0.8,
@@ -288,15 +358,15 @@ export function applyDriveStyle(map: maplibregl.Map): void {
           ['linear'],
           ['coalesce', ['get', 'render_height'], 6],
           0,
-          '#3b414b',
+          palette.buildings[0],
           40,
-          '#525a67',
+          palette.buildings[1],
           150,
-          '#7b8798',
+          palette.buildings[2],
         ],
         'fill-extrusion-height': ['coalesce', ['get', 'render_height'], 6],
         'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
-        'fill-extrusion-opacity': 0.94,
+        'fill-extrusion-opacity': 1,
         'fill-extrusion-vertical-gradient': true,
       },
     },
@@ -310,7 +380,7 @@ export function applyDriveStyle(map: maplibregl.Map): void {
       'source-layer': 'building',
       minzoom: 15,
       paint: {
-        'line-color': 'rgba(190, 205, 225, 0.28)',
+        'line-color': palette.buildingEdge,
         'line-width': ['interpolate', ['linear'], ['zoom'], 15, 0.3, 18, 1],
       },
     },
@@ -321,20 +391,21 @@ export function applyDriveStyle(map: maplibregl.Map): void {
   // faces stay bright as the camera turns with the bus.
   map.setLight({
     anchor: 'viewport',
-    color: '#ffffff',
-    intensity: 0.55,
+    ...palette.light,
     position: [1.4, 210, 45],
   });
 
   // Fog: distant geometry dissolves into the ground colour instead of ending at a
   // hard edge.
+  // The sky itself is left clear and painted in CSS behind the map: MapLibre places its
+  // horizon without the camera padding, so its sky came out as a strip along the top.
   map.setSky({
-    'sky-color': GROUND,
-    'horizon-color': GROUND,
-    'fog-color': GROUND,
+    'sky-color': palette.sky,
+    'horizon-color': palette.horizon,
+    'fog-color': palette.fog,
     'fog-ground-blend': 0.55,
     'horizon-fog-blend': 0.8,
-    'sky-horizon-blend': 0.6,
+    'sky-horizon-blend': 0,
   });
 }
 
@@ -347,17 +418,17 @@ export function applyDriveStyle(map: maplibregl.Map): void {
 export async function addStreetFurniture(
   map: maplibregl.Map,
   before: string,
-): Promise<void> {
+): Promise<GeoJSON.FeatureCollection | null> {
   let data: GeoJSON.FeatureCollection;
   try {
     const response = await fetch('/data/street-furniture.geojson');
-    if (!response.ok) return;
+    if (!response.ok) return null;
     data = (await response.json()) as GeoJSON.FeatureCollection;
   } catch {
-    return;
+    return null;
   }
   // The map may have been torn down while the file was loading.
-  if (!map.getStyle() || map.getSource('street-furniture')) return;
+  if (!map.getStyle() || map.getSource('street-furniture')) return data;
 
   map.addSource('street-furniture', { type: 'geojson', data });
   const kind = (k: string): maplibregl.ExpressionSpecification => [
@@ -431,4 +502,5 @@ export async function addStreetFurniture(
     },
     before,
   );
+  return data;
 }

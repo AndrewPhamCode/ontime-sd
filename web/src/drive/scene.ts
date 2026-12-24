@@ -8,6 +8,7 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { createCarFleet, type CarPose } from './cars';
 import { placement, type Placement } from './placement';
+import { createScenery, type Scenery } from './scenery';
 import { BUS_LENGTH, TROLLEY_LENGTH, buildBus, buildTrolley } from './vehicleLayer';
 
 export const SCENE_LAYER_ID = 'drive-scene';
@@ -42,6 +43,9 @@ interface MapLike {
 export interface SceneFrame {
   lon: number;
   lat: number;
+  /** The same place in the route's own metres, for the scenery. */
+  x: number;
+  y: number;
   heading: number;
   trolley: boolean;
   /** The road ahead, nearest first. */
@@ -195,17 +199,24 @@ export interface DriveScene {
     onRemove: () => void;
   };
   update: (frame: SceneFrame) => void;
+  setScenery: (scenery: Scenery) => void;
 }
 
-export function createDriveScene(): DriveScene {
+export function createDriveScene(day: boolean): DriveScene {
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera();
   let renderer: THREE.WebGLRenderer | null = null;
   let map: MapLike | null = null;
   let origin: Placement | null = null;
 
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x555b63, 1.5));
-  const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+  scene.add(
+    new THREE.HemisphereLight(
+      day ? 0xdcebff : 0xffffff,
+      day ? 0x9a917c : 0x555b63,
+      day ? 1.7 : 1.5,
+    ),
+  );
+  const sun = new THREE.DirectionalLight(day ? 0xfff1d8 : 0xffffff, day ? 2.8 : 2.2);
   sun.position.set(-0.5, -0.45, 1);
   scene.add(sun);
 
@@ -219,7 +230,8 @@ export function createDriveScene(): DriveScene {
   const chevrons = createChevrons();
   const fleet = createCarFleet(contactShadow(4.8, 1.9));
   const world = new THREE.Group();
-  world.add(fleet.group, ribbon.mesh, vehicle, chevrons.group);
+  const scenery = createScenery();
+  world.add(scenery.group, fleet.group, ribbon.mesh, vehicle, chevrons.group);
   world.visible = false;
   scene.add(world);
 
@@ -249,7 +261,7 @@ export function createDriveScene(): DriveScene {
           // because it needs the GL context in a known state.
           const pmrem = new THREE.PMREMGenerator(renderer);
           scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-          scene.environmentIntensity = 0.45;
+          scene.environmentIntensity = day ? 0.6 : 0.45;
           pmrem.dispose();
           renderer.resetState();
         }
@@ -291,7 +303,12 @@ export function createDriveScene(): DriveScene {
       ribbon.update(frame.ribbon);
       chevrons.update(frame.turn);
       fleet.update(frame.cars);
+      scenery.update(frame.x, frame.y);
       world.visible = true;
+      map?.triggerRepaint();
+    },
+    setScenery(next) {
+      scenery.set(next);
       map?.triggerRepaint();
     },
   };

@@ -1053,6 +1053,31 @@ body,
   );
 }
 
+/* The map is transparent above its horizon, which the fixed pitch puts a tenth of the
+   way down whatever the window size. By day the sky is painted here, behind it. */
+.drive-day {
+  background: linear-gradient(to bottom, #6ba6dc 0%, #dce8ee 11%, #dce8ee 100%);
+}
+
+.drive-day .drive-haze {
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(220, 232, 238, 0.4) 32%,
+    rgba(220, 232, 238, 0.2) 50%,
+    transparent 100%
+  );
+}
+
+.drive-day .drive-speed {
+  color: #14202e;
+  text-shadow: 0 1px 14px rgba(255, 255, 255, 0.8);
+}
+
+.drive-day .drive-speed-u {
+  color: #33465c;
+}
+
 .drive small {
   color: #8da0bb;
   font-size: 11px;
@@ -1370,6 +1395,18 @@ body,
   .drive-sim {
     bottom: auto;
     top: 150px;
+  }
+
+  /* Over the road here, not the sky, so the number needs a ground of its own. */
+  .drive-day .drive-speed {
+    padding: 4px 12px;
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.78);
+  }
+
+  .drive-sim small,
+  .drive-result {
+    display: none;
   }
 
   .drive-turn {
