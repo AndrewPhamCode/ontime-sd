@@ -30,6 +30,8 @@ export function Drive() {
     [model, roads.loading, roads.data, trolley],
   );
 
+  const [traffic, setTraffic] = useState(true);
+
   const mapRef = useRef<DriveMapHandle | null>(null);
   const onFrame = useCallback((t: number, dt: number) => mapRef.current?.update(t, dt), []);
   const replay = useReplay(model?.track.start ?? 0, model?.track.end ?? 0, onFrame);
@@ -44,6 +46,7 @@ export function Drive() {
         road={road}
         roads={roads.data}
         trolley={trolley}
+        traffic={traffic}
       />
       <div className="drive-haze" aria-hidden="true" />
       <Hud
@@ -53,6 +56,8 @@ export function Drive() {
         model={model}
         replay={replay}
         road={road}
+        traffic={trolley ? null : traffic}
+        onTraffic={setTraffic}
       />
       {trips.loading || trip.loading ? (
         <div className="drive-note">Loading trip…</div>

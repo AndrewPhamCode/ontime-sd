@@ -44,9 +44,21 @@ interface Props {
   model: DriveModel | null;
   replay: Replay;
   road: DriveRoad | null;
+  /** Whether simulated cars are shown, or null where there are none to show. */
+  traffic: boolean | null;
+  onTraffic: (on: boolean) => void;
 }
 
-export function Hud({ trips, current, onChoose, model, replay, road }: Props) {
+export function Hud({
+  trips,
+  current,
+  onChoose,
+  model,
+  replay,
+  road,
+  traffic,
+  onTraffic,
+}: Props) {
   const { t } = replay;
   const track = model?.track;
   const stops = model?.stops ?? [];
@@ -158,6 +170,20 @@ export function Hud({ trips, current, onChoose, model, replay, road }: Props) {
           </div>
         ) : null}
       </div>
+
+      {traffic !== null ? (
+        <label className="drive-sim">
+          <input
+            type="checkbox"
+            checked={traffic}
+            onChange={(e) => onTraffic(e.target.checked)}
+          />
+          <span>
+            <b>Simulated traffic</b>
+            <small>The bus is a real recorded trip. The cars are not.</small>
+          </span>
+        </label>
+      ) : null}
 
       <div className="drive-controls">
         <button

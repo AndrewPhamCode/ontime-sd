@@ -2441,7 +2441,8 @@ and shipping a model stay on the laptop.
 
 ## ADR-0055: Drive replays real recorded trips, and only ones worth showing
 
-**Status:** Accepted
+**Status:** Accepted. Amended by ADR-0072: the bus is still a replay, but simulated cars
+can now be drawn around it.
 
 Drive mode is a chase-camera replay of one finished bus trip, with the HUD showing
 what MTS said, what our model said, and when the bus actually arrived. It exists to
@@ -3244,3 +3245,42 @@ count is assumed from the road class. Lane lines are generated, not surveyed.
 **In an interview.** "The data says how far along the route the bus is, not which lane
 it is in. I kept those separate in the code, so the display can be polished without
 touching anything the accuracy numbers depend on."
+
+
+## ADR-0072: Simulated cars around a real bus, labelled as simulated
+
+**Status:** Accepted. Amends "nothing is simulated" in ADR-0055.
+
+**Decision.** Drive draws simulated cars around the replayed bus, on by default, with a
+label on screen for as long as they are: "Simulated traffic. The bus is a real recorded
+trip. The cars are not." The same control turns them off. The bus still plays back its
+pings exactly. The cars react to it, and it never reacts to them, so no arrival time or
+error on screen can be affected.
+
+**Why.** We have no data on other vehicles, and an empty city looks broken. The risk is a
+viewer taking the cars for data, so the label is not optional or tucked in a menu.
+
+**The model.** Each car is a distance along the route plus a lane number. Following
+distance is the Intelligent Driver Model, one acceleration formula from own speed, gap
+and closing speed. A car changes lane when held up, or when its lane ends, if the gap is
+safe. Because lanes are one-dimensional, nobody steers and no collision geometry is
+needed. The end of a lane is treated as a stopped car: the first version let cars reach
+it and dropped them there, which made 2 to 8 cars a minute vanish within 100 m of the
+bus. After the change it was zero on 11 of 12 real trips and 0.6 a minute on the other.
+
+**When the bus drives at a car.** The pings win. A car in the way changes lane if it can
+and is otherwise carried along in front of the bus.
+
+**Repeatable.** The generator is seeded by the trip and the place, so the same seek shows
+the same cars, and the tests are deterministic.
+
+**Rejected.** Real nearby MTS buses only: honest, but usually none are in view. SUMO or a
+similar engine: a server process for scenery. Cross traffic at junctions: the cars would
+need signal states we do not have, and the real bus would appear to run red lights.
+
+**Cost.** About 30 cars and 0.01 ms per step. Drawing is two instanced calls per car
+model however many cars there are.
+
+**In an interview.** "The bus is evidence and the cars are scenery, and the screen says
+which is which. The dependency only goes one way, so the simulation cannot touch a
+number."
