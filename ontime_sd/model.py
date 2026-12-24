@@ -21,6 +21,7 @@ import logging
 import os
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 import asyncpg
 import numpy as np
@@ -37,8 +38,14 @@ from ontime_sd.features import (
     segment_sum,
 )
 from ontime_sd.headline_summary import days_in, refresh_headline_summary
+from ontime_sd.model_artifact import MODEL_FILE, save_artifact
 from ontime_sd.network_state import load_route_conditions
-from ontime_sd.segments import SegmentMeans, fit_segment_stats, load_segment_means
+from ontime_sd.segments import (
+    SegmentMeans,
+    fit_segment_stats,
+    load_segment_means,
+    load_segment_rows,
+)
 
 log = logging.getLogger(__name__)
 
@@ -251,12 +258,16 @@ async def run_phase5(
     lgbm_source: str = SOURCE_LGBM,
     half_life_days: float | None = None,
     budget_rows: int | None = None,
+    save_model_dir: Path | None = None,
 ) -> dict[str, int]:
     """Fit, predict and score all three predictors on the test window.
 
     `lgbm_source` names the stored rows, so two training rules can be scored on the
     same week side by side. `half_life_days` and `budget_rows` switch on the
     expanding window (ADR-0061); left unset, training is exactly as before.
+    `save_model_dir` keeps the trained model, with the segment means and route
+    codes it needs to predict again, as a directory (ADR-0067). Left unset, the
+    model is discarded after scoring, as it always was.
     """
     import lightgbm as lgb
 
@@ -425,6 +436,41 @@ async def run_phase5(
         for row in mae:
             summary.setdefault(row["source"], {})[str(row["horizon_minutes"])] = row["mae_seconds"]
 
+        params: dict[str, object] = {
+            **LGBM_PARAMS,
+            "num_boost_round": LGBM_ROUNDS,
+            "half_life_days": half_life_days,
+            "budget_rows": budget_rows,
+        }
+        if save_model_dir is not None:
+            # Saved before model_runs is written, so the row can name the exact
+            # file it describes. The rows are the ones `means` was built from.
+            manifest = save_artifact(
+                save_model_dir,
+                booster=booster,
+                segment_rows=await load_segment_rows(conn, feed_version, train_to),
+                fit_through=means.fit_through,
+                route_index=route_index,
+                details={
+                    "source": lgbm_source,
+                    "train_from": train_from.isoformat(),
+                    "train_to": train_to.isoformat(),
+                    "test_from": test_from.isoformat(),
+                    "test_to": test_to.isoformat(),
+                    "feed_version": feed_version,
+                    "best_rounds": best_rounds,
+                    "params": params,
+                    "train_rows": len(y_train),
+                    "test_rows": len(test_contexts),
+                    "mae_by_horizon": summary.get(lgbm_source, {}),
+                },
+            )
+            params["model_sha256"] = manifest["files"][MODEL_FILE]
+            log.info(
+                "saved model",
+                extra={"directory": str(save_model_dir), "sha256": params["model_sha256"]},
+            )
+
         await conn.execute(
             """
             insert into model_runs (source, train_from, train_to, test_from, test_to,
@@ -440,14 +486,7 @@ async def run_phase5(
             len(y_train),
             len(test_contexts),
             json.dumps(list(FEATURE_NAMES)),
-            json.dumps(
-                {
-                    **LGBM_PARAMS,
-                    "num_boost_round": LGBM_ROUNDS,
-                    "half_life_days": half_life_days,
-                    "budget_rows": budget_rows,
-                }
-            ),
+            json.dumps(params),
             json.dumps(summary),
             f"segment stats fit through {means.fit_through}",
         )
@@ -484,6 +523,8 @@ def main() -> None:
     parser.add_argument("--lgbm-source", default=SOURCE_LGBM)
     parser.add_argument("--half-life-days", type=float, default=None)
     parser.add_argument("--budget-rows", type=int, default=None)
+    # Keep the trained model as a directory (ADR-0067). Off by default.
+    parser.add_argument("--save-model", type=Path, default=None, metavar="DIR")
     args = parser.parse_args()
 
     settings = Settings.from_env()
@@ -501,6 +542,7 @@ def main() -> None:
                 lgbm_source=args.lgbm_source,
                 half_life_days=args.half_life_days,
                 budget_rows=args.budget_rows,
+                save_model_dir=args.save_model,
             )
         finally:
             await pool.close()

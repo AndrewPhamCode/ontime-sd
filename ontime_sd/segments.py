@@ -154,49 +154,73 @@ class SegmentMeans:
         return self.global_mean, LEVEL_GLOBAL
 
 
-async def load_segment_means(
-    conn: asyncpg.Connection, feed_version: str, fit_through: date
-) -> SegmentMeans:
-    """Load one fit into memory, with its fallback aggregates.
+# One row of segment_stats as the model uses it: from_stop_id, to_stop_id,
+# hour_bin, is_weekend, n, mean_seconds. Kept as plain tuples so a saved model
+# (ontime_sd/model_artifact.py) can store and rebuild exactly the same means.
+SegmentRow = tuple[str, str, int, bool, int, float]
 
-    Fallbacks are derived from the same rows, so they inherit the same
-    train-only boundary rather than being computed separately and risking a leak.
-    """
+
+async def load_segment_rows(
+    conn: asyncpg.Connection, feed_version: str, fit_through: date
+) -> list[SegmentRow]:
+    """The rows of one fit, in a stable order."""
     rows = await conn.fetch(
         """
         select from_stop_id, to_stop_id, hour_bin, is_weekend, n, mean_seconds
         from segment_stats
         where feed_version = $1 and fit_through_date = $2
+        order by from_stop_id, to_stop_id, hour_bin, is_weekend
         """,
         feed_version,
         fit_through,
     )
+    return [
+        (
+            row["from_stop_id"],
+            row["to_stop_id"],
+            row["hour_bin"],
+            row["is_weekend"],
+            row["n"],
+            row["mean_seconds"],
+        )
+        for row in rows
+    ]
 
+
+def means_from_rows(fit_through: date, rows: list[SegmentRow]) -> SegmentMeans:
+    """Build the means and their fallback chain from one fit's rows.
+
+    Fallbacks are derived from the same rows, so they inherit the same
+    train-only boundary rather than being computed separately and risking a leak.
+    """
     means = SegmentMeans(fit_through=fit_through)
     weighted: dict[tuple[str, str], tuple[float, int]] = {}
     total_seconds = 0.0
     total_n = 0
 
-    for row in rows:
-        key = (row["from_stop_id"], row["to_stop_id"], row["hour_bin"], row["is_weekend"])
-        means.exact[key] = row["mean_seconds"]
+    for from_stop, to_stop, hour_bin, is_weekend, n, mean_seconds in rows:
+        means.exact[(from_stop, to_stop, hour_bin, is_weekend)] = mean_seconds
 
-        segment = (row["from_stop_id"], row["to_stop_id"])
+        segment = (from_stop, to_stop)
         accumulated, count = weighted.get(segment, (0.0, 0))
-        weighted[segment] = (
-            accumulated + row["mean_seconds"] * row["n"],
-            count + row["n"],
-        )
+        weighted[segment] = (accumulated + mean_seconds * n, count + n)
 
-        total_seconds += row["mean_seconds"] * row["n"]
-        total_n += row["n"]
+        total_seconds += mean_seconds * n
+        total_n += n
 
     means.by_segment = {
         segment: total / count for segment, (total, count) in weighted.items() if count
     }
     if total_n:
         means.global_mean = total_seconds / total_n
+    return means
 
+
+async def load_segment_means(
+    conn: asyncpg.Connection, feed_version: str, fit_through: date
+) -> SegmentMeans:
+    """Load one fit into memory, with its fallback aggregates."""
+    means = means_from_rows(fit_through, await load_segment_rows(conn, feed_version, fit_through))
     log.info(
         "loaded segment means",
         extra={
