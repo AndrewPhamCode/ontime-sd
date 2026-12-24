@@ -75,6 +75,9 @@ health: ## Hit the collector health endpoint
 street-furniture: ## Fetch crosswalks, stop lines and trees from OSM for Drive (needs `make api`)
 	uv run ontime-street-furniture
 
+road-attributes: ## Fetch speed limits and lane counts from OSM for Drive (needs `make api`)
+	uv run ontime-road-attributes
+
 load-gtfs: ## Download and load the static GTFS schedule (skips if unchanged)
 	uv run ontime-load-gtfs
 
@@ -176,6 +179,6 @@ coverage: ## Show collection coverage and feed health from poll_log
 .PHONY: help install up down nuke migrate mock run test lint fmt psql health \
 	service-install service-uninstall service-status service-logs coverage \
 	load-gtfs load-gtfs-force schedule infer-arrivals arrivals evaluate headline-summary serving-tables baseline model compare \
-	street-furniture api ui web-install web-check web-types \
+	street-furniture road-attributes api ui web-install web-check web-types \
 	infra-init infra-plan infra-apply infra-destroy infra-output migrate-to-aws \
 	infra-allow-me ssh-aws

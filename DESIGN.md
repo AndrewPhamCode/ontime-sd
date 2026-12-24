@@ -3172,3 +3172,42 @@ then needs a model trained by the new code before it can switch.
 **In an interview.** "A model is not just the weights. It is the weights plus the
 statistics its features were computed from, and loading it with different ones fails
 silently, so the file refuses to load instead."
+
+
+## ADR-0070: Drive shows the posted speed limit, and nothing where it is unknown
+
+**Status:** Accepted
+
+**Decision.** `ontime-road-attributes` asks Overpass once for the roads along every
+replayable route and writes `web/public/data/roads.json` (speed limit, lane counts,
+one-way flag, centreline; about 2.9 MB, 0.6 MB gzipped). In the browser, `roads.ts`
+walks the route shape in 10 m steps and finds the road under each step. The HUD draws
+a US speed limit sign beside the bus's speed.
+
+**Coverage is partial, and the sign says so by not being there.** Measured on the 13
+bus route and direction pairs Drive offered on 2026-12-23, a road was found under at
+least 99% of each route, but the share with a posted limit ran from 18% (815) to 95%
+(944). Where OSM has no `maxspeed`, no sign is drawn. It is not filled from the next
+road along, nor from California's default limits, because both are guesses that would
+look like a sign. A bare number ("50") is dropped too: OSM reads it as km/h.
+
+**Matching.** A road must point within 35 degrees of the bus's heading, which rules
+out cross streets and, for one-way roads, the opposite carriageway. Changing road
+costs an extra 5 m, and ramps and service roads cost 6 m, or the match would flip
+between a freeway and the ramp beside it.
+
+**No speeding warning.** The speed shown is distance over a 60 second window between
+GPS pings. That is good enough to display and not good enough to accuse a driver.
+
+**Rejected.** SanGIS `ROADS_ALL` has a speed field with full coverage, but its own
+metadata says it is an average driving speed by road class, not the posted limit. A
+per-shape profile computed in Python: it would go stale whenever MTS changes a shape,
+while matching in the browser works on whatever shape the API returns (30 to 80 ms).
+
+**Limits.** School zone and other conditional limits are ignored. A route added after
+the file was built shows no sign until the loader is rerun. Trolleys get no sign: they
+do not run on the road.
+
+**In an interview.** "The city's own dataset had a speed column with 100% coverage and
+I did not use it, because it was not the posted limit. I took the source with gaps and
+left the gaps visible."

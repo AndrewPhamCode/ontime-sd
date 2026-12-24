@@ -5,6 +5,8 @@ import { Hud } from '../drive/Hud';
 import { buildDriveModel } from '../drive/model';
 import { useReplay } from '../drive/useReplay';
 import { isTrolley } from '../lib/eta';
+import { distanceAt } from '../lib/replay';
+import { limitAt, loadRoads, matchRoads } from '../lib/roads';
 import { useApi } from '../lib/useApi';
 
 /** Drive mode: a recorded trip replayed from a chase camera, with what MTS and
@@ -21,6 +23,15 @@ export function Drive() {
   );
   const model = useMemo(() => (trip.data ? buildDriveModel(trip.data) : null), [trip.data]);
 
+  const roads = useApi(loadRoads);
+  const trolley = isTrolley(current?.route_type ?? null);
+  // The trolley runs on its own track, so a road's limit says nothing about it.
+  const profile = useMemo(
+    () =>
+      model && roads.data && !trolley ? matchRoads(model.track.path, roads.data) : null,
+    [model, roads.data, trolley],
+  );
+
   const mapRef = useRef<DriveMapHandle | null>(null);
   const onFrame = useCallback((t: number, dt: number) => mapRef.current?.update(t, dt), []);
   const replay = useReplay(model?.track.start ?? 0, model?.track.end ?? 0, onFrame);
@@ -29,11 +40,7 @@ export function Drive() {
 
   return (
     <div className="drive">
-      <DriveMap
-        ref={mapRef}
-        model={model}
-        trolley={isTrolley(current?.route_type ?? null)}
-      />
+      <DriveMap ref={mapRef} model={model} trolley={trolley} />
       <div className="drive-haze" aria-hidden="true" />
       <Hud
         trips={trips.data ?? []}
@@ -41,6 +48,9 @@ export function Drive() {
         onChoose={setChosen}
         model={model}
         replay={replay}
+        limit={
+          model && profile ? limitAt(profile, distanceAt(model.track, replay.t)) : null
+        }
       />
       {trips.loading || trip.loading ? (
         <div className="drive-note">Loading trip…</div>

@@ -41,9 +41,11 @@ interface Props {
   onChoose: (trip: ReplayTripSummary) => void;
   model: DriveModel | null;
   replay: Replay;
+  /** Posted limit in mph, or null when OpenStreetMap has none here. */
+  limit: number | null;
 }
 
-export function Hud({ trips, current, onChoose, model, replay }: Props) {
+export function Hud({ trips, current, onChoose, model, replay, limit }: Props) {
   const { t } = replay;
   const track = model?.track;
   const stops = model?.stops ?? [];
@@ -75,6 +77,12 @@ export function Hud({ trips, current, onChoose, model, replay }: Props) {
       <div className="drive-speed" aria-label="Speed">
         <span className="drive-speed-n">{Math.round(mph)}</span>
         <span className="drive-speed-u">mph</span>
+        {limit !== null ? (
+          <div className="drive-limit" aria-label={`Speed limit ${limit} miles per hour`}>
+            <small>Speed limit</small>
+            <b>{limit}</b>
+          </div>
+        ) : null}
       </div>
 
       <div className="drive-next">

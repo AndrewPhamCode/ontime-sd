@@ -30,6 +30,7 @@ ontime-model = "ontime_sd.model:main"
 ontime-weekly = "ontime_sd.weekly:main"
 ontime-api = "ontime_sd.api:main"
 ontime-street-furniture = "ontime_sd.street_furniture:main"
+ontime-road-attributes = "ontime_sd.road_attributes:main"
 
 [dependency-groups]
 dev = [
