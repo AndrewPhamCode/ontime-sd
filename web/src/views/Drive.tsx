@@ -2,11 +2,10 @@ import { useCallback, useMemo, useRef, useState } from 'react';
 import { api, type ReplayTripSummary } from '../api/client';
 import { DriveMap, type DriveMapHandle } from '../drive/DriveMap';
 import { Hud } from '../drive/Hud';
-import { buildDriveModel } from '../drive/model';
+import { buildDriveModel, buildDriveRoad } from '../drive/model';
 import { useReplay } from '../drive/useReplay';
 import { isTrolley } from '../lib/eta';
-import { distanceAt } from '../lib/replay';
-import { limitAt, loadRoads, matchRoads } from '../lib/roads';
+import { loadRoads } from '../lib/roads';
 import { useApi } from '../lib/useApi';
 
 /** Drive mode: a recorded trip replayed from a chase camera, with what MTS and
@@ -25,11 +24,10 @@ export function Drive() {
 
   const roads = useApi(loadRoads);
   const trolley = isTrolley(current?.route_type ?? null);
-  // The trolley runs on its own track, so a road's limit says nothing about it.
-  const profile = useMemo(
+  const road = useMemo(
     () =>
-      model && roads.data && !trolley ? matchRoads(model.track.path, roads.data) : null,
-    [model, roads.data, trolley],
+      model && !roads.loading ? buildDriveRoad(model, trolley ? null : roads.data) : null,
+    [model, roads.loading, roads.data, trolley],
   );
 
   const mapRef = useRef<DriveMapHandle | null>(null);
@@ -40,7 +38,13 @@ export function Drive() {
 
   return (
     <div className="drive">
-      <DriveMap ref={mapRef} model={model} trolley={trolley} />
+      <DriveMap
+        ref={mapRef}
+        model={model}
+        road={road}
+        roads={roads.data}
+        trolley={trolley}
+      />
       <div className="drive-haze" aria-hidden="true" />
       <Hud
         trips={trips.data ?? []}
@@ -48,9 +52,7 @@ export function Drive() {
         onChoose={setChosen}
         model={model}
         replay={replay}
-        limit={
-          model && profile ? limitAt(profile, distanceAt(model.track, replay.t)) : null
-        }
+        road={road}
       />
       {trips.loading || trip.loading ? (
         <div className="drive-note">Loading trip…</div>

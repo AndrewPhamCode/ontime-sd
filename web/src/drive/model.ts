@@ -7,6 +7,8 @@ import {
   type LonLat,
   type Track,
 } from '../lib/replay';
+import { matchRoads, type Road, type RoadProfile } from '../lib/roads';
+import { buildCorridor, findTurns, type Corridor, type Turn } from './lanes';
 
 export interface DriveStop {
   seq: number;
@@ -67,4 +69,25 @@ export function buildDriveModel(trip: ReplayTrip): DriveModel {
  *  has called at every stop. */
 export function nextStopIndex(stops: readonly DriveStop[], t: number): number {
   return stops.findIndex((s) => s.arrivedAt > t);
+}
+
+/** The road a trip runs on: what the sign, the ribbon and the camera read. */
+export interface DriveRoad {
+  profile: RoadProfile | null;
+  corridor: Corridor;
+  turns: Turn[];
+}
+
+/** `roads` is null for a trolley, which runs on its own track: no limit, no lanes. */
+export function buildDriveRoad(
+  model: DriveModel,
+  roads: readonly Road[] | null,
+): DriveRoad {
+  const { path } = model.track;
+  const profile = roads && roads.length > 0 ? matchRoads(path, roads) : null;
+  return {
+    profile,
+    corridor: buildCorridor(path, profile),
+    turns: roads ? findTurns(path, profile) : [],
+  };
 }

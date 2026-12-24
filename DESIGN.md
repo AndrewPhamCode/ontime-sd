@@ -3211,3 +3211,36 @@ do not run on the road.
 **In an interview.** "The city's own dataset had a speed column with 100% coverage and
 I did not use it, because it was not the posted limit. I took the source with gaps and
 left the gaps visible."
+
+
+## ADR-0071: Drive puts a true-size bus in a real lane, and shows its path
+
+**Status:** Accepted. Replaces the 2.4x vehicle scale in ADR-0056.
+
+**Decision.** `lanes.ts` turns the matched road (ADR-0070) into one line, the centre of
+the rightmost lane, with the number of lanes to its left. The bus, its path ribbon and
+the lane lines are all placed from it. The bus is drawn at true size and the camera
+comes closer instead (zoom 19.9 at rest, 18.9 at 65 mph). A bright ribbon covers the
+150 m ahead, and chevrons stand at a corner the bus is about to take.
+
+**Why.** The GTFS shape is one line near the middle of the street, so a bus drawn on it
+straddles the centre line. That did not show while the road was a plain grey band. It
+shows as soon as there are lanes. An oversized bus would cover two of them.
+
+**What is real and what is staging.** Distance along the route, time and speed still
+come from the pings, untouched. The sideways position does not: pings are not precise
+enough to say which lane a bus was in, so it is assumed to be in the right lane, moving
+over only before a left turn and after its last stop.
+
+**Precision.** The Three.js scene is in metres with the bus at the origin. Mercator
+coordinates in a 32-bit float would round vertices to a grid of a metre or more.
+
+**Rejected.** Updating the ribbon as a map source: it re-tiles in a worker, so it lags
+the bus by a frame or more. Lane positions from OSM `turn:lanes`: too rarely tagged.
+
+**Limits.** Where OSM has no lane count (14% of the distance on an 8 route sample) the
+count is assumed from the road class. Lane lines are generated, not surveyed.
+
+**In an interview.** "The data says how far along the route the bus is, not which lane
+it is in. I kept those separate in the code, so the display can be polished without
+touching anything the accuracy numbers depend on."

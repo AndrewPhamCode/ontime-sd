@@ -1,11 +1,13 @@
 import type { ReplayTripSummary } from '../api/client';
 import { formatSignedMinutes } from '../lib/format';
 import { distanceAt, speedAt } from '../lib/replay';
-import { nextStopIndex, type DriveModel } from './model';
+import { limitAt } from '../lib/roads';
+import { nextStopIndex, type DriveModel, type DriveRoad } from './model';
 import { SPEEDS, type Replay } from './useReplay';
 
 const MPH_PER_MPS = 2.23694;
 const FEET_PER_METRE = 3.28084;
+const TURN_NOTICE_METRES = 400;
 
 const clock = new Intl.DateTimeFormat('en-US', {
   timeZone: 'America/Los_Angeles',
@@ -41,11 +43,10 @@ interface Props {
   onChoose: (trip: ReplayTripSummary) => void;
   model: DriveModel | null;
   replay: Replay;
-  /** Posted limit in mph, or null when OpenStreetMap has none here. */
-  limit: number | null;
+  road: DriveRoad | null;
 }
 
-export function Hud({ trips, current, onChoose, model, replay, limit }: Props) {
+export function Hud({ trips, current, onChoose, model, replay, road }: Props) {
   const { t } = replay;
   const track = model?.track;
   const stops = model?.stops ?? [];
@@ -57,8 +58,11 @@ export function Hud({ trips, current, onChoose, model, replay, limit }: Props) {
       : null;
 
   const mph = track ? Math.max(0, speedAt(track, t) * MPH_PER_MPS) : 0;
-  const toNext =
-    track && nextStop ? Math.max(0, nextStop.distance - distanceAt(track, t)) : 0;
+  const distance = track ? distanceAt(track, t) : 0;
+  const limit = road?.profile ? limitAt(road.profile, distance) : null;
+  const turn = road?.turns.find((x) => x.distance > distance) ?? null;
+  const toTurn = turn ? turn.distance - distance : Infinity;
+  const toNext = track && nextStop ? Math.max(0, nextStop.distance - distance) : 0;
   const span = track ? Math.max(1, track.end - track.start) : 1;
   const route = current?.route_short_name ?? current?.route_id ?? '';
 
@@ -73,6 +77,18 @@ export function Hud({ trips, current, onChoose, model, replay, limit }: Props) {
           </div>
         </div>
       </div>
+
+      {turn && toTurn < TURN_NOTICE_METRES ? (
+        <div className="drive-turn">
+          <svg viewBox="0 0 24 24" aria-hidden="true" data-side={turn.side}>
+            <path d="M6 21v-9a4 4 0 0 1 4-4h9M14 3l5 5-5 5" />
+          </svg>
+          <div>
+            <strong>Turn {turn.side}</strong>
+            <small>{formatDistance(toTurn)}</small>
+          </div>
+        </div>
+      ) : null}
 
       <div className="drive-speed" aria-label="Speed">
         <span className="drive-speed-n">{Math.round(mph)}</span>
