@@ -5,242 +5,255 @@
 [![CI](https://github.com/AndrewPhamCode/ontime-sd/actions/workflows/ci.yml/badge.svg)](https://github.com/AndrewPhamCode/ontime-sd/actions/workflows/ci.yml)
 [![Deploy](https://github.com/AndrewPhamCode/ontime-sd/actions/workflows/deploy.yml/badge.svg)](https://github.com/AndrewPhamCode/ontime-sd/actions/workflows/deploy.yml)
 
-Real-time arrival predictions for San Diego MTS buses and trolleys, built to beat
-the agency's own ETAs.
+Arrival predictions for San Diego MTS buses and trolleys, built to beat the
+agency's own ETAs and to say honestly by how much.
 
-The live site runs on an EC2 instance that collects the GTFS-Realtime feed around
-the clock, with the React front end served by CloudFront from S3 and the API
-proxied through the same distribution, so there is one origin and no CORS. All of
-it is described in [infra/](infra/) as Terraform.
+A collector on AWS records MTS's GTFS-Realtime feed every 15 seconds. Arrivals are
+reconstructed from the GPS, MTS's predictions are scored against them, and a
+LightGBM model is trained weekly and scored on the same arrivals. A React and
+MapLibre site shows the live map, the accuracy numbers and replays of real trips.
 
-## The metric
+## The result
 
-One number decides whether this project worked: **mean absolute error of arrival
-predictions, ours against MTS's official predictions**, broken down by how far
-ahead the prediction was made (1, 5, 10, and 20 minutes out).
+**The model's error is 16 to 25% lower than MTS's, at every horizon, on the same
+arrivals.** Two test weeks, Nov 9 to 22, 2026. Mean absolute error in seconds:
 
-**The baseline now exists.** Measured over five service days, on 198,878 arrivals
-reconstructed from GPS, MTS's own predictions have a mean absolute error of:
-
-| Horizon | MAE | p90 |
-| --- | --- | --- |
-| 1 minute | **0.90 min** | 1.65 min |
-| 5 minutes | **1.36 min** | 2.80 min |
-| 10 minutes | **1.70 min** | 3.60 min |
-| 20 minutes | **2.23 min** | 4.85 min |
-
-That is the number to beat.
-
-**It is now beaten at three of the four horizons.** Scored on identical rows over
-a time based split, training on 2026-09-28 to 09-30 and testing on 10-01 to 10-02:
-
-| Horizon | MTS | MTS, same post-processing | **Ours** | p90, MTS vs ours | n |
+| Prediction made | MTS | **Ours** | Lower by | p90, MTS vs ours | Arrivals |
 | --- | --- | --- | --- | --- | --- |
-| 1 minute | 0.92 | 0.77 | **0.66** | 1.67 vs **1.10** | 49,537 |
-| 5 minutes | 1.37 | 1.34 | **1.25** | 2.85 vs **2.73** | 47,753 |
-| 10 minutes | 1.68 | 1.68 | **1.66** | 3.78 vs **3.50** | 45,274 |
-| 20 minutes | **2.16** | **2.16** | 2.22 | 5.08 vs **4.73** | 39,115 |
+| 1 minute out | 42.5 | **31.8** | 25% | 65 vs **60** | 949,203 |
+| 5 minutes out | 76.6 | **59.3** | 23% | 159 vs **126** | 934,594 |
+| 10 minutes out | 97.0 | **79.5** | 18% | 206 vs **167** | 907,946 |
+| 20 minutes out | 127.4 | **107.4** | 16% | 276 vs **228** | 812,514 |
 
-Three things about that table are deliberate, because each one is a way the
-comparison could have been quietly rigged:
+It holds in each week on its own: at 20 minutes, 127.7 vs 107.4 in the first and
+127.1 vs 107.4 in the second. Reproduce with
+[`scripts/site_vs_model.sql`](scripts/site_vs_model.sql).
 
-- **Identical rows.** The model only produces a prediction where it has an anchor,
-  which is 77% of rows at the twenty minute horizon, and the rows it declines are
-  the hard ones near the start of a trip. Averaging MTS over all rows while
-  averaging the model over its own subset made the model look ahead at 10 and 20
-  minutes when on equal rows it was behind. See ADR-0043.
-- **The same post-processing on both sides.** Most of the model's gain comes from
-  refusing to predict an arrival in the past, which is knowably wrong when the
-  prediction is made. MTS's published predictions land in the past 15.5% of the
-  time at one minute out, so the third column applies the identical correction to
-  them. Against their raw output the claim would be 28%; against like-for-like it
-  is 14%. Both are stated. See ADR-0044.
-- **Twenty minutes is a loss, and is reported as one.** Closing it needs the live
-  vehicle position the agency has and this model is denied.
+### How it was scored, and why each rule is there
 
-The features that were *expected* to win contributed nothing, and ADR-0045 records
-that too: route level recent delay carries 0.12% of the model's gain and the
-training-range fix about 0.05 minutes. One feature, the sum of per-segment
-historical means, carries 90.5%.
+Each of these closes a way the comparison could flatter the model without anyone
+meaning it to.
 
-Read these as a preliminary sample rather than a published statistic. They come
-from five days at 35 to 70% collection coverage, there is no weekend data, and
-error at short horizons is partly this project's own GPS gaps rather than MTS's.
-All of that is quantified in [DESIGN.md](DESIGN.md) ADR-0037 rather than hidden.
+- **Identical rows.** Both sides are averaged over exactly the arrivals where both
+  made a prediction at that horizon. The model declines some rows, mostly hard ones
+  near the start of a trip, and averaging MTS over all rows against the model over
+  its own easier subset once made the model look ahead when it was behind
+  ([ADR-0043](DESIGN.md)).
+- **The same post-processing on both sides.** A prediction that places the arrival
+  before the moment it was made is knowably wrong, so the model never does that.
+  The MTS column gets the identical correction. Against MTS's raw output (49.8 s at
+  one minute) the gap would look bigger; the table uses the fair one
+  ([ADR-0044](DESIGN.md)).
+- **Trained only on the past.** Each test week's model is trained on days before it,
+  and the segment travel-time statistics it uses carry a `fit_through_date` that is
+  checked against the test window in code, not by convention
+  ([ADR-0038](DESIGN.md)). The round count is chosen on a time-ordered validation
+  split, never on the test week.
+- **No MTS-derived features.** MTS's own prediction would be a strong feature. It is
+  banned, because a model that leans on it cannot claim to beat it.
+- **The truth is filtered for quality, and the filter is fixed.** Arrivals are only
+  scored when GPS pings on both sides are close enough to place the crossing
+  (`ping_gap_seconds <= 180`). The threshold was set before any of these results and
+  is not loosened to improve a number.
+- **Two weeks, chosen for cleanliness, not for score.** Later weeks were trained
+  on GPS merged from two collectors (ADR-0053), which changes which arrivals exist,
+  so they are not comparable with earlier weeks and are left out rather than mixed
+  in. Earlier October weeks are in an S3 archive and have not been rescored this
+  way yet. All eight weekly runs since October beat MTS on their own metrics, but
+  those runs averaged each side over its own rows, so they are not quoted here.
 
-Being specific about what is unproven matters more here than a good demo. A
-prediction system that cannot state its error honestly is not a prediction system.
+### What the live site shows today
 
-### A bug found from a replay, and what fixing it did
+**Not this model yet.** A stop's upcoming arrivals on the site are MTS's live
+prediction, shifted by the bias measured for that stop and route. Scored the same
+way, that correction is better than raw MTS at 5 to 20 minutes but worse at one
+minute, and the model beats it everywhere:
 
-A replay of route 235 showed us off by exactly 5.00 minutes while MTS was off by
-1.43. The bus had reached its first stop 39 minutes early and waited out its
-layover, and the model read that as a bus running far ahead of schedule. The fix
-holds a bus at its first stop until its scheduled time, using only the published
-schedule (ADR-0059). One run per week, no tuning, MAE in seconds, same rows:
+| Prediction made | MTS raw | What the site shows | Ours |
+| --- | --- | --- | --- |
+| 1 minute out | 49.8 | 62.2 | **31.8** |
+| 5 minutes out | 78.1 | 72.2 | **59.3** |
+| 10 minutes out | 97.5 | 82.2 | **79.5** |
+| 20 minutes out | 127.5 | 116.9 | **107.4** |
+
+The site's bias here is built only from weeks before each test week, as the live
+site would have had it. It is worse at one minute because it applies the bias
+measured at ten minutes to every arrival. Serving the model live is the next step:
+each weekly model is now saved with everything it needs to predict again
+([ADR-0067](DESIGN.md)), and the API does not load one yet.
+
+## How it got here
+
+The first comparison, five days in early October at 35 to 70% collection coverage,
+**lost at 20 minutes** (2.22 against MTS's 2.16 minutes) and won narrowly
+elsewhere. Three things changed that, each measured before it was adopted:
+
+**More, and always-on, collection.** The collector moved from a laptop that slept
+(32% coverage) to an EC2 instance polling every 15 seconds ([ADR-0041](DESIGN.md),
+[ADR-0052](DESIGN.md)). The model needs weeks of history, and realtime data not
+captured is gone.
+
+**A bug found by watching a replay.** Route 235 showed us off by exactly 5.00
+minutes while MTS was off by 1.43. The bus had reached its first stop 39 minutes
+early and waited out its layover, and the model read that as a bus far ahead of
+schedule. The fix holds a bus at its first stop until its scheduled departure, using
+only the published schedule ([ADR-0059](DESIGN.md)). One run per week, no tuning:
 
 | Test week | Horizon | Before | After | MTS |
 | --- | --- | --- | --- | --- |
 | Nov 9 to 15 | 20 min | 119 | **109.4** | 131.9 |
 | Nov 16 to 22 | 20 min | 119 | **109.2** | 130.5 |
-| Nov 30 to Dec 6 | 20 min | 123.6 | **116.5** | not recomputed |
 
-It is a 7 to 10 second gain at 20 minutes, 2 to 3 seconds at 10, about 1 at 5, and
-nothing at 1 minute. The "before" column is kept as the baseline. The fix did not
-touch the rows where the model predicts "arriving now": about 10% of predictions at
-one minute are still pinned there, and that is the next thing to investigate.
+**More history, older days counting less.** The model now trains on everything
+collected, with a 28 day half-life and a 10 million row cap, instead of only the 7
+days before the test week ([ADR-0061](DESIGN.md)). The rule was written down before
+the test, and it was lower in all 12 week-and-horizon cells it was tried on, by 0.3 to
+3.5 seconds, with the gain growing as history grows.
 
-### More history helps, a little
-
-The weekly model now trains on everything collected, with older days counting for
-less (half-life 28 days, capped at 10 million training rows), instead of only the
-7 days before the test week (ADR-0061). The rule was written down before the test.
-MAE in seconds, 7 day baseline then expanding, same rows:
-
-| Test week | 5 min | 10 min | 20 min |
-| --- | --- | --- | --- |
-| Nov 9 to 15 | 59.5, **58.6** | 80.4, **79.0** | 109.4, **107.4** |
-| Nov 16 to 22 | 61.0, **60.4** | 81.6, **80.3** | 109.2, **107.4** |
-| Nov 23 to 29 | 58.8, **57.7** | 78.3, **76.4** | 104.9, **101.4** |
-
-Lower in all 12 cells, but small, and it grows with the history behind the week
-(3.5 seconds at 20 minutes in the last week). Three weeks cannot say what months of
-history do. The 7 day numbers are kept as the baseline.
-
-## Status
-
-| Phase | State | Needs the API key |
-| --- | --- | --- |
-| 1. Realtime collector | **Done**, running | No, built against a mock feed |
-| 2. Static GTFS loader | **Done**, real feed loaded | No, the schedule is a public download |
-| 3. Arrival inference | **Done**, 613k arrivals | Needs real GPS, mock is too clean |
-| 4. Baseline evaluation | **Done**, number measured | This is where the metric comes from |
-| 5. Model | **Pipeline done**, at parity | Needs weeks of real history to improve |
-| 6. API and map | Not started | Yes |
-| 7. Production deploy | Not started | Yes |
-
-The collector runs continuously because the model needs weeks of history and
-history cannot be backfilled. Realtime data not captured is gone.
+**What did not work, recorded so it is not tried again** ([ADR-0045](DESIGN.md)):
+the fleet's recent delay on the route, the route as a categorical feature, and a
+wider stops-ahead training range all moved the error by nothing measurable. One
+feature, the sum of historical travel times for the segments still ahead, carries
+90% of the model's gain. The model is that baseline plus a learned correction, and
+it says so.
 
 ## How it works
 
 ```
-  MTS GTFS-Realtime                      MTS static GTFS
-  (vehicle positions,                    (schedule, stops,
-   trip updates)                          shapes, calendar)
-         |                                       |
-         | every 30s, two independent            | weekly, one transaction
-         | async tasks, jittered backoff         | 1.62M rows via COPY
-         v                                       v
-  +--------------------------------------------------------+
-  |                      Postgres 16                       |
-  |                                                        |
-  |  vehicle_positions   lossless GPS pings                |
-  |  predictions         MTS ETAs, change-only storage     |
-  |  poll_log            every poll attempt, incl. skips   |
-  |  stop_times/shapes   schedule, keyed by feed_version   |
-  |  service_dates       which services run on which day   |
-  +--------------------------------------------------------+
-         |
-         v
-  Phase 3: snap GPS to route shape, interpolate stop crossings
-  Phase 4: compare MTS predictions to what actually happened  <- the metric
-  Phase 5: model that beats it
+ MTS GTFS-Realtime (every 15 s)          MTS static GTFS (weekly)
+            |                                      |
+            v                                      v
+ +------------------------- EC2 (t4g.small) ---------------------------+
+ |  collector --> Postgres 16 <-- nightly: GPS -> arrivals -> scoring  |
+ |                    ^   |                                            |
+ |                    |   +--> FastAPI (read only)                    |
+ +--------------------|---------------|-------------------------------+
+                      |               v
+   weekly, over SSM   |        CloudFront: React + MapLibre from S3,
+   export and load    |        /api proxied to the instance (one origin,
+                      |        no CORS)
+                      v
+ GitHub Actions runner (16 GB, free): restore, train LightGBM, score the
+ week, save the model to a versioned S3 bucket, send the scores back
 ```
 
-Two things in that diagram are load bearing and worth explaining.
+- **Arrivals are inferred, not reported.** The feed has GPS pings, not "arrived at
+  stop" events. Each ping is snapped to the route shape and the crossing of each
+  stop is interpolated between pings. That reconstructed arrival is the truth every
+  prediction is scored against.
+- **Predictions are stored only when they change.** MTS republishes every upcoming
+  stop of every trip on every poll. The collector keeps the last written prediction
+  per stop in memory and writes only when it moves by 30 seconds or more.
+- **`poll_log` records every poll, including skips and failures.** Without the
+  successes there is no denominator, so coverage could not be measured, and a feed
+  outage could not be told apart from a collector outage.
+- **Training never runs on the collection host.** Training once starved the
+  collector's CPU and cost ten minutes of data that cannot be recollected
+  ([ADR-0049](DESIGN.md)). The weekly job runs on a GitHub runner, and the
+  collector only exports and loads, with no parallel workers, a 10 second lock
+  timeout and a check afterwards that it missed no polls ([ADR-0066](DESIGN.md)).
 
-**Change-only prediction storage.** MTS republishes its predictions for every
-upcoming stop of every active trip every 30 seconds. Storing all of them would be
-tens of millions of near identical rows per day. Instead the collector keeps the
-last written prediction per `(start_date, trip_id, stop_sequence)` in memory and
-writes only when it moves by 30 seconds or more. Observed in practice: consecutive
-polls writing 244, then 167, then 15, then 3 rows as the cache warms.
+## Design decisions worth asking about
 
-**`poll_log` records every attempt, including the skips and failures.** Without
-the successes there is no denominator, so collection coverage and feed failure rate
-would both be uncomputable. This is how a feed outage is told apart from a
-collector outage.
+Each links to its record in [DESIGN.md](DESIGN.md), which states the decision, the
+alternatives rejected, and what breaks at scale.
+
+- **One box for collection, database and API** (ADR-0041). Cheapest thing that is
+  always on, about $25 a month. The cost is a single point of failure, which the
+  runbook and alarms cover.
+- **No AWS keys anywhere.** GitHub Actions gets short-lived credentials through
+  OIDC. The trainer's role is trusted only from one GitHub environment, so it and
+  the deploy role cannot assume each other ([ADR-0048](DESIGN.md),
+  [ADR-0066](DESIGN.md)).
+- **Mean absolute error as the training objective**, matching the reported metric.
+  Squared error would chase the long tail of badly observed arrivals.
+- **Slow numbers are built by the pipeline, not per request.** A per-stop bias query
+  scanned 8 GB and was cancelled at the 30 second timeout every time. It now
+  lives in small tables rebuilt nightly ([ADR-0054](DESIGN.md),
+  [ADR-0065](DESIGN.md)).
+- **A saved model is more than its weights.** It is saved with the segment
+  statistics and route codes its features were built from, and refuses to load if
+  any file disagrees with its manifest, because loading it with different ones would
+  fail silently ([ADR-0067](DESIGN.md)).
+
+## Status
+
+| Part | State |
+| --- | --- |
+| Realtime collector | Running on EC2, every 15 s |
+| Static GTFS loader | Running, weekly |
+| Arrival inference and MTS scoring | Running, nightly |
+| Model | Trained and scored per week; weekly retraining on GitHub Actions, first runs in progress |
+| API and map | Live, with accuracy pages and Drive replays of real trips |
+| Model served live on the site | Not yet: models are now saved, the API does not load one |
+
+## Known limitations
+
+- **Two clean weeks.** The headline rests on Nov 9 to 22. The direction matches
+  every weekly run since October, but the exact percentages are an estimate.
+- **The truth has error too.** Arrivals are interpolated between GPS pings 15 to 30
+  seconds apart, so no predictor can reach zero, and some of the remaining error at
+  one minute is the label, not the prediction.
+- **The model sees the last stop the bus reached, not where it is now.** That
+  "anchor" is a median of 150 seconds old when a prediction is made. Adding the live
+  GPS position is the largest remaining improvement.
+- **The site does not serve the model yet**, as above.
+- **One box.** If the instance dies, collection stops until it is rebuilt. The data
+  lives on a separate volume with daily snapshots.
+- **The weekly schedule depends on repository activity.** GitHub pauses scheduled
+  workflows after 60 days without commits, and the alarm fires on a failed run, not
+  a missing one.
 
 ## Quickstart
 
-Requires Docker Desktop, [uv](https://docs.astral.sh/uv/), and Python 3.11+.
+Requires Docker (OrbStack or Docker Desktop), [uv](https://docs.astral.sh/uv/) and
+Python 3.11+.
 
 ```bash
 cp .env.example .env      # the API key stays here, never committed
 make install              # sync the virtualenv
 make up                   # Postgres 16 in Docker, on host port 5433
 make migrate              # apply the schema
-make test                 # 287 tests against a real Postgres
+make test                 # the suite, against a real Postgres
 
-make load-gtfs            # load the real MTS schedule, ~17s for 1.6M rows
-
-make mock                 # terminal 2: fake moving buses in GTFS-RT format
+make load-gtfs            # the real MTS schedule, about 1.6M rows
+make mock                 # terminal 2: fake moving buses in GTFS-Realtime format
 make run                  # terminal 3: the collector
-make health               # is it healthy
-make coverage             # what the data says actually happened
+make api                  # terminal 4: the API on :8000
+make ui                   # terminal 5: the site on :5174
 ```
 
-`make help` lists everything. Port 5433 rather than 5432 because the development
-machine already runs a Homebrew Postgres.
+`make help` lists everything. No API key is needed for any of the above: the mock
+feed generates moving vehicles in real GTFS-Realtime protobuf, mirrors the MTS URL
+shape so switching to production is one environment variable, and can inject
+failures (HTTP 500s, slow responses, truncated protobuf, frozen timestamps).
 
-No API key is needed for any of the above. The mock feed server generates
-plausible moving vehicles in real GTFS-Realtime protobuf, mirrors the MTS URL
-shape so that switching to production is a single environment variable, and can
-inject failures (HTTP 500s, slow responses, truncated protobuf, frozen feed
-timestamps) to exercise the error paths.
+## What has been verified
 
-## What has actually been verified
-
-Measured, not assumed:
-
-- **1,623,412 rows loaded in 16.6 seconds** from the real MTS feed, with every
-  table's count matching the raw files exactly.
-- **11,432 `stop_times` rows are at hour 24 or later**, maximum 27:36:00. This is
-  why schedule times are stored as integer seconds past service-day midnight
-  rather than as times of day.
-- **`shape_dist_traveled` is in miles**, determined by summing haversine distance
-  along the longest shapes and matching the declared value to 0.0%. It is
-  converted to metres on load, because Phase 3 compares it against GPS distances
-  and the error would otherwise be a silent factor of 1609.
-- **All 682 route shapes are strictly monotonic** in distance along the shape,
-  asserted at load time because arrival interpolation depends on it.
-- **Backoff behaves as designed** during a real feed outage: gaps of 0.05, 0.81,
-  2.40, 5.87, 7.04, 24.60 and 9.49 seconds, each inside its doubling ceiling, with
-  the two feeds recovering independently 36 seconds apart.
-- **287 tests**, run against a real Postgres service container in CI rather than
-  against mocks, because the behavior under test is `ON CONFLICT` semantics,
-  composite key enforcement, and `timestamptz` handling.
-
-## Known limitations
-
-Stated plainly because they affect how far the results can be trusted:
-
-- **Collection coverage is currently 32%.** The collector runs on a laptop that
-  sleeps, producing 64 gaps in a recent 24 hour window. Gaps are recorded in
-  `poll_log` rather than hidden, so coverage stays measurable, but moving to an
-  always on host is a prerequisite for trusting any model trained on this data.
-- **All data collected before the key arrived is synthetic.** It proves the
-  pipeline works and is worthless as training data, so it is deleted before real
-  collection starts rather than mixed in.
-- **Service day inference is approximate** when the feed omits `start_date`, which
-  is wrong for a trip observed after midnight. Phase 2 provides what is needed to
-  fix this; the fix is deferred to Phase 3.
+- **559 tests**, run against a real Postgres in CI rather than mocks, because what
+  matters is `ON CONFLICT` behaviour, composite keys and `timestamptz` handling.
+- **The schedule loads exactly**: 1,623,412 rows in 16.6 seconds, every table
+  matching the raw files.
+- **11,432 `stop_times` are at hour 24 or later** (up to 27:36:00), which is why
+  schedule times are integer seconds past service-day midnight, not times of day.
+- **`shape_dist_traveled` is in miles**, found by summing haversine distance along
+  the longest shapes. It is converted on load; otherwise every GPS comparison would
+  be off by a silent factor of 1609.
+- **A saved model predicts bit for bit what it did before saving**, and refuses to
+  load with a changed file or a different feature list (tests in
+  `tests/test_model_artifact.py`).
 
 ## Stack
 
-Python 3.11+, `httpx`, `asyncpg` with raw SQL and no ORM, `gtfs-realtime-bindings`,
-`pytest`. Postgres 16, working on plain Postgres with no required extensions.
-Docker Compose for local development, GitHub Actions for CI. FastAPI, React with
-MapLibre, and LightGBM are in use.
+Python 3.11+, `httpx`, `asyncpg` with raw SQL and no ORM, LightGBM, FastAPI,
+Postgres 16. React, Vite and MapLibre. Terraform for AWS (EC2, S3, CloudFront, IAM,
+CloudWatch), GitHub Actions for CI, deploys and weekly training.
 
 ## Documentation
 
-- **[DESIGN.md](DESIGN.md)** records the architectural decisions, each with its
-  reasoning, the alternatives that were rejected, and what breaks at scale. Start
-  here to understand why anything is the way it is.
-- **[RUNBOOK.md](RUNBOOK.md)** covers what to do when something breaks, what is
-  deliberately not an alert, and how to deploy to AWS.
-- **[CLAUDE.md](CLAUDE.md)** is the project charter and working rules.
+- **[DESIGN.md](DESIGN.md)**: every architectural decision, with its reasoning,
+  what was rejected, and what breaks at scale.
+- **[RUNBOOK.md](RUNBOOK.md)**: what to do when something breaks, what is
+  deliberately not an alert, and how to deploy.
 
 Data from [San Diego MTS](https://www.sdmts.com/business-center/app-developers/terms-and-conditions).
