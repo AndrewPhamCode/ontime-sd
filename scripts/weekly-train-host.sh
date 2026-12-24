@@ -34,6 +34,12 @@ set -euo pipefail
 
 : "${HANDOFF_BUCKET:?}" "${COLLECTOR_INSTANCE_ID:?}"
 DRY_RUN="${DRY_RUN:-0}"
+# Weeks trained per run, oldest first. One week of expanding-window training is
+# roughly 2 to 3 hours on a 4 core runner, and the job has 4, so two weeks in one
+# run would hit the timeout and score nothing. A backlog is caught up with extra
+# manual runs, one week each.
+MAX_WEEKS="${MAX_WEEKS:-1}"
+[[ "$MAX_WEEKS" =~ ^[1-9][0-9]*$ ]] || { echo "error: MAX_WEEKS must be a positive whole number" >&2; exit 1; }
 [[ "$DRY_RUN" == 0 || "$DRY_RUN" == 1 ]] || { echo "error: DRY_RUN must be 0 or 1" >&2; exit 1; }
 [[ "$DRY_RUN" == 1 ]] && echo "==> dry run: nothing will be written to the collector or to S3 models"
 if [[ "$DRY_RUN" == 0 ]]; then
@@ -171,7 +177,7 @@ fi
 echo "    $(wc -l < "$WORK/days.txt" | tr -d ' ') scored days, $(wc -l < "$WORK/mondays.txt" | tr -d ' ') model runs, schema $REMOTE_VERSION"
 
 uv sync --quiet
-uv run ontime-weekly --print-windows \
+uv run ontime-weekly --print-windows --max-weeks "$MAX_WEEKS" \
   --scored-days-file "$WORK/days.txt" --scored-mondays-file "$WORK/mondays.txt" > "$WORK/windows.txt"
 if [[ ! -s "$WORK/windows.txt" ]]; then
   echo "==> nothing to do: every complete week is already scored"

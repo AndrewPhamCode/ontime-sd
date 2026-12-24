@@ -61,6 +61,8 @@ jobs:
       # A scheduled run has no inputs, so it is a real run. A manual run follows
       # the box, which defaults to a dry run.
       DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && '1' || '0' }}
+      # One week per run, so a run fits the 4 hour timeout (see the script).
+      MAX_WEEKS: '1'
 
     steps:
       - name: Check configuration
