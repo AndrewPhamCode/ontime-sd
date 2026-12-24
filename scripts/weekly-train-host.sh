@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # One weekly run, on the training host (infra/trainer.tf). ADR-0060.
 #
-# Needs: HANDOFF_BUCKET, COLLECTOR_INSTANCE_ID, AWS credentials from the instance
-# role, docker, uv, jq, psql. Run by infra/trainer_user_data.sh, which reports the
-# outcome and terminates the instance, so this script only has to exit non-zero
-# on any failure.
+# Needs: HANDOFF_BUCKET, COLLECTOR_INSTANCE_ID, AWS credentials, docker, uv, jq,
+# psql. Run by infra/trainer_user_data.sh on the training host, or by
+# .github/workflows/weekly-train.yml on a GitHub runner. Either caller reports the
+# outcome, so this script only has to exit non-zero on any failure.
+#
+# DRY_RUN=1 does everything except step 6: it reads from the collector, trains
+# and builds the load, but never writes to the collector. Use it for the first
+# run on a new host, to measure the export's cost and the job's peak memory.
 #
 # The collector is never reconfigured and never trains (ADR-0049). It is asked,
 # through SSM Run Command, to do two cheap things: copy tables out to S3, and
@@ -26,17 +30,30 @@
 set -euo pipefail
 
 : "${HANDOFF_BUCKET:?}" "${COLLECTOR_INSTANCE_ID:?}"
+DRY_RUN="${DRY_RUN:-0}"
+[[ "$DRY_RUN" == 0 || "$DRY_RUN" == 1 ]] || { echo "error: DRY_RUN must be 0 or 1" >&2; exit 1; }
+[[ "$DRY_RUN" == 1 ]] && echo "==> dry run: nothing will be written to the collector"
 B="$HANDOFF_BUCKET"
 C="$COLLECTOR_INSTANCE_ID"
 RUN="$(date -u +%Y%m%dT%H%M%SZ)"
 PFX="runs/$RUN"
 WORK="$(mktemp -d)"
-trap 'docker rm -f ontime-train-pg >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
+RUN_START=""   # the collector's clock when this run first touched it
 
 PG_PORT=5433
 export DATABASE_URL="postgresql://ontime:ontime@localhost:${PG_PORT}/ontime_sd"
 LOCAL="psql $DATABASE_URL -X -q -v ON_ERROR_STOP=1"
-REMOTE_PSQL='docker exec -i ontime-sd-postgres psql -U ontime -d ontime_sd -X -q -v ON_ERROR_STOP=1'
+# Every session this job opens on the collector runs with three limits, so it
+# cannot crowd out the poller that shares the box (ADR-0049, ADR-0066):
+#   - no parallel workers, so a big scan uses one of the two cores, not both
+#   - lock_timeout: give up after 10 s waiting for a lock instead of queueing
+#     behind (and in front of) the poller's writes
+#   - statement_timeout: the batch ceiling (BATCH_COMMAND_TIMEOUT in db.py)
+# A failed load rolls back whole and the week is picked again next run.
+REMOTE_PGOPTIONS='-c max_parallel_workers_per_gather=0 -c lock_timeout=10s -c statement_timeout=1800s'
+REMOTE_PSQL="docker exec -i -e PGOPTIONS='$REMOTE_PGOPTIONS' ontime-sd-postgres psql -U ontime -d ontime_sd -X -q -v ON_ERROR_STOP=1"
+# Compression and upload on the collector run at the lowest CPU priority.
+LOW='nice -n 19'
 
 # Run a shell command on the collector and print its stdout. Fails the script if
 # the command fails, times out or is cancelled. Output over about 24 KB is
@@ -75,9 +92,52 @@ remote_sql() {
 export_to_s3() { # name, select
   local sql
   sql="\\copy ($2) to stdout csv"
-  ssm_run "set -euo pipefail; echo $(printf '%s\n' "$sql" | base64 | tr -d '\n') | base64 -d | $REMOTE_PSQL | gzip -1 | aws s3 cp - s3://$B/$PFX/$1.csv.gz" >/dev/null
+  ssm_run "set -euo pipefail; echo $(printf '%s\n' "$sql" | base64 | tr -d '\n') | base64 -d | $REMOTE_PSQL | $LOW gzip -1 | $LOW aws s3 cp - s3://$B/$PFX/$1.csv.gz" >/dev/null
   echo "    exported $1"
 }
+
+# Did this run cost the collector any polls? Reads poll_log from RUN_START to
+# now and fails the job if vehicle positions went more than 60 s without a
+# successful poll (the interval is 15 s, ADR-0052) or hit a db_error. Runs on
+# every exit once the collector has been touched, so a run that dies halfway
+# is checked too. A gap can also be MTS being down; the output says which
+# statuses it saw, so read it before blaming the job.
+check_polls() {
+  local out
+  out="$(remote_sql "
+with p as (
+  select started_at, status,
+         started_at - lag(started_at) over (order by started_at) as gap
+    from poll_log
+   where feed = 'vehicle_positions' and started_at >= '$RUN_START'
+     and status in ('ok', 'skipped_unchanged'))
+select coalesce(extract(epoch from max(gap))::int, -1),
+       (select count(*) from poll_log where started_at >= '$RUN_START'),
+       (select count(*) from poll_log where started_at >= '$RUN_START'
+          and status not in ('ok', 'skipped_unchanged')),
+       (select count(*) from poll_log where started_at >= '$RUN_START'
+          and status = 'db_error'),
+       extract(epoch from now() - coalesce(max(started_at), '$RUN_START'))::int
+  from p;")" || { echo "error: could not read poll_log after the run" >&2; return 1; }
+  local max_gap polls failed db_errors since_last
+  IFS='|' read -r max_gap polls failed db_errors since_last <<<"$out"
+  echo "==> collector during this run: $polls polls, $failed not ok ($db_errors db_error), longest gap ${max_gap}s, last good poll ${since_last}s ago"
+  if (( max_gap > 60 || since_last > 60 || db_errors > 0 )); then
+    echo "error: the collector missed polls while this job ran. Check poll_log from $RUN_START." >&2
+    return 1
+  fi
+}
+
+on_exit() {
+  local status=$?
+  docker rm -f ontime-train-pg >/dev/null 2>&1 || true
+  rm -rf "$WORK"
+  if [[ -n "$RUN_START" ]]; then
+    check_polls || status=1
+  fi
+  exit "$status"
+}
+trap on_exit EXIT
 
 # --------------------------------------------------------------------- 1, 2
 echo "==> asking the collector what is scored"
@@ -88,7 +148,9 @@ select 'M ' || test_from from (select distinct test_from from model_runs) s;
 select 'V ' || max(version) from schema_migrations;
 select 'F ' || min(start_date) from arrivals;
 select 'H ' || (to_regproc('refresh_headline_summary') is not null);
+select 'T ' || now();
 ")"
+RUN_START="$(sed -n 's/^T //p' <<<"$facts")"
 sed -n 's/^D //p' <<<"$facts" > "$WORK/days.txt"
 sed -n 's/^M //p' <<<"$facts" > "$WORK/mondays.txt"
 REMOTE_VERSION="$(sed -n 's/^V //p' <<<"$facts" | tr -d '[:space:]')"
@@ -249,6 +311,10 @@ SQL
     printf "select refresh_serving_tables();\n"
   } | gzip -c > "$STAGE/load.sql.gz"
 
+  if [[ "$DRY_RUN" == 1 ]]; then
+    echo "==> dry run: built the load for $TEST_FROM..$TEST_TO ($(wc -l < "$STAGE/scored.csv" | tr -d ' ') rows), not loading it"
+    continue
+  fi
   aws s3 cp "$STAGE/load.sql.gz" "s3://$B/$PFX/load-$TEST_FROM.sql.gz" --only-show-errors
   echo "==> loading $TEST_FROM..$TEST_TO on the collector"
   ssm_run "set -euo pipefail; aws s3 cp s3://$B/$PFX/load-$TEST_FROM.sql.gz - | gunzip | $REMOTE_PSQL -t -A" | sed 's/^/    /'

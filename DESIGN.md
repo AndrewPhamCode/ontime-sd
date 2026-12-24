@@ -3047,3 +3047,72 @@ with history: minutes now, longer as months accumulate. Moving it to per day par
 sums is the next step once it costs more than the nightly window allows. The bias is
 over all history with no decay, so a route change is diluted by older data; that is the
 existing definition, kept unchanged here.
+
+
+## ADR-0066: The weekly trainer runs on a GitHub runner, not a second EC2 instance
+
+**Status.** Provisional, until a dry run and one real run have been watched.
+
+**Problem.** ADR-0060 put the weekly run on an r7g.large launched by EventBridge.
+The account is on the AWS Free plan, which rejects instance types over 8 GB, so the
+schedule has never been enabled and the live model has not been retrained since it
+was shipped by hand.
+
+**Decision.** `.github/workflows/weekly-train.yml` runs the same
+`scripts/weekly-train-host.sh` on `ubuntu-latest`. A public repository's runner has
+16 GB and 4 vCPUs at no cost, the same memory the r7g.large was chosen for. The
+script is unchanged except for `DRY_RUN=1`, which trains and builds the load but
+never writes to the collector. Everything ADR-0060 promised still holds: the
+collector only exports and loads (ADR-0049), a week loads whole or not at all, the
+`model_runs` row is written last, and the same failure metric feeds the same alarm.
+
+- *Access.* A new role, `ontime-sd-github-trainer`, with the EC2 trainer's policy
+  document, unchanged. Its trust is pinned to the OIDC subject of the GitHub
+  environment `weekly-train`, which only allows `main`. A job with an environment
+  gets a different subject from one without, so the deploy workflow cannot assume
+  this role and this workflow cannot assume the deploy role.
+- *Off by default.* The job stops at its first step until the environment's three
+  variables exist, the schedule fires only when the repository variable
+  `TRAINER_ENABLED` is `true`, and a manual run is a dry run unless unticked.
+- *One at a time.* A concurrency group queues a second run instead of cancelling
+  the first, because cancelling mid-load is the thing to avoid.
+- *Credentials.* Four hours, matching `timeout-minutes`. The default hour could
+  expire between the export and the load.
+- *Memory.* Every run prints the runner's peak memory in use, since the 16 GB is
+  shared with the scratch Postgres.
+- *The collector comes first.* Every session the job opens on the collector has
+  no parallel workers (one of the two cores stays free), a 10 s lock timeout and
+  the 30 minute batch statement timeout, and compression and upload run under
+  `nice -n 19`. On every exit the job reads `poll_log` for its own run and fails
+  if vehicle positions went more than 60 s without a good poll, so a run that
+  cost data says so.
+- *The role finds the collector by its tag.* The running collector's `user_data`
+  predates ADR-0052, so Terraform plans to replace it, and anything that refers to
+  `aws_instance.collector` is pulled into that plan, even under `-target`. The
+  trainer policy looks the instance up instead. The drift is left for a planned
+  window and is a warning in the RUNBOOK.
+
+**Rejected.**
+
+- *Upgrading the AWS plan.* The cheapest change in money (cents a week), and the EC2
+  path stays in place for it. Not chosen now so that nothing in the account changes
+  beyond one IAM role.
+- *Training on the laptop under launchd.* Free and simple, but it puts a personal
+  machine back in the loop that ADR-0060 took it out of.
+- *Fitting the job in 8 GB.* Means lowering ADR-0061's 10 million row cap, which was
+  fixed before its test. The expanding window result would need rerunning first.
+- *Pinning the trust to `ref:refs/heads/main`.* The deploy role already trusts that
+  subject, so any workflow on main could assume either role.
+
+**What breaks at scale.** The export crosses the internet to GitHub instead of
+staying in the region, and grows with all history (ADR-0061 trains from the first
+collected day). S3 egress is free to 100 GB a month, far above one export a week
+today. GitHub's 6 hour job limit and the 16 GB runner are hard ceilings. When the
+run nears either, the move is the EC2 trainer after a plan upgrade, or a smaller
+export once older weeks are archived to S3. GitHub also pauses scheduled workflows
+in a repository with no commits for 60 days. The alarm fires on a failed run, not a
+missing one, so a quiet repository could stop training silently.
+
+**In an interview.** "The job did not need AWS compute, only AWS access. It runs on
+a free 16 GB runner with a role that can export, load and nothing else, and it is a
+dry run until I have watched it."
