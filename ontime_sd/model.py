@@ -81,6 +81,9 @@ LGBM_EARLY_STOPPING = 50
 # result nobody can decompose is a result nobody should trust.
 CLAMP_TO_CUTOFF = os.environ.get("ONTIME_NO_CLAMP") != "1"
 
+# Rows per insert statement in store_predictions.
+STORE_CHUNK_ROWS = 250_000
+
 
 def _clamp_to_cutoff(context: Context, remaining_seconds: float) -> datetime:
     """Arrival time from a predicted travel time, never earlier than the cutoff.
@@ -229,23 +232,33 @@ async def load_trip_stops(
 async def store_predictions(
     conn: asyncpg.Connection, source: str, predictions: list[Prediction]
 ) -> int:
-    """Write predictions as scored rows, reusing the arrival they were made for."""
+    """Write predictions as scored rows, reusing the arrival they were made for.
+
+    In chunks inside one transaction: still all or nothing, but no single statement
+    grows with the week. One 3.4M row insert ran past the 30 minute batch timeout
+    on the laptop database (2026-12-24), and a week only gets bigger.
+    """
     if not predictions:
         return 0
 
-    status = await conn.execute(
-        _INSERT_SQL,
-        source,
-        [p.context.start_date for p in predictions],
-        [p.context.trip_id for p in predictions],
-        [p.context.target_sequence for p in predictions],
-        [p.context.horizon_minutes for p in predictions],
-        [p.predicted_arrival for p in predictions],
-    )
-    try:
-        return int(status.split()[-1])
-    except (ValueError, IndexError):
-        return 0
+    written = 0
+    async with conn.transaction():
+        for start in range(0, len(predictions), STORE_CHUNK_ROWS):
+            chunk = predictions[start : start + STORE_CHUNK_ROWS]
+            status = await conn.execute(
+                _INSERT_SQL,
+                source,
+                [p.context.start_date for p in chunk],
+                [p.context.trip_id for p in chunk],
+                [p.context.target_sequence for p in chunk],
+                [p.context.horizon_minutes for p in chunk],
+                [p.predicted_arrival for p in chunk],
+            )
+            try:
+                written += int(status.split()[-1])
+            except (ValueError, IndexError):
+                pass
+    return written
 
 
 async def run_phase5(
