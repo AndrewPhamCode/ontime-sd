@@ -6,7 +6,7 @@
  *  would snap vertices to a grid of a metre or more. */
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import { createCarFleet, type CarPose } from './cars';
+import { createCarFleet, type CarFleet, type CarPose } from './cars';
 import { placement, type Placement } from './placement';
 import type { Palette } from './driveStyle';
 import type { RoadHeights } from './elevation';
@@ -17,7 +17,9 @@ import { createBuildingLayer } from './buildingLayer';
 import { createSignBoards } from './signBoards';
 import type { ExitSign } from './signs';
 import { createScenery, type Scenery } from './scenery';
-import { BUS_LENGTH, TROLLEY_LENGTH, buildBus, buildTrolley } from './vehicleLayer';
+import { loadVehicleModels } from './models';
+import { buildDetailedTrolley } from './trolley';
+import { BUS_LENGTH, TROLLEY_LENGTH, buildBus } from './vehicleLayer';
 
 export const SCENE_LAYER_ID = 'drive-scene';
 
@@ -241,15 +243,16 @@ export function createDriveScene(day: boolean, palette: Palette): DriveScene {
   sun.position.set(-0.5, -0.45, 1);
   scene.add(sun);
 
-  const bus = buildBus();
-  bus.add(contactShadow(BUS_LENGTH, 2.6));
-  const trolley = buildTrolley();
+  // The plain bus stands in until the imported one arrives, or for good if it cannot.
+  const bus = new THREE.Group();
+  const standIn = buildBus();
+  bus.add(standIn, contactShadow(BUS_LENGTH, 2.6));
+  const trolley = buildDetailedTrolley();
   trolley.add(contactShadow(TROLLEY_LENGTH, 2.7));
   const vehicle = new THREE.Group();
   vehicle.add(bus, trolley);
   const ribbon = createRibbon();
   const chevrons = createChevrons();
-  const fleet = createCarFleet(contactShadow(4.8, 1.9));
   const world = new THREE.Group();
   const scenery = createScenery();
   const roads = createRoadLayer(palette);
@@ -262,11 +265,24 @@ export function createDriveScene(day: boolean, palette: Palette): DriveScene {
     roads.group,
     signs.group,
     scenery.group,
-    fleet.group,
     ribbon.mesh,
     vehicle,
     chevrons.group,
   );
+  let fleet: CarFleet | null = null;
+  let cars: readonly CarPose[] = [];
+  loadVehicleModels()
+    .then((models) => {
+      bus.remove(standIn);
+      bus.add(models.bus);
+      fleet = createCarFleet(models, contactShadow(4.8, 1.9));
+      fleet.update(cars);
+      world.add(fleet.group);
+      map?.triggerRepaint();
+    })
+    .catch((cause: unknown) => {
+      console.warn('Drive: vehicle models unavailable, so no cars are drawn', cause);
+    });
   world.visible = false;
   scene.add(world);
 
@@ -346,7 +362,8 @@ export function createDriveScene(day: boolean, palette: Palette): DriveScene {
       trolley.visible = frame.trolley;
       ribbon.update(frame.ribbon);
       chevrons.update(frame.turn);
-      fleet.update(frame.cars);
+      cars = frame.cars;
+      fleet?.update(cars);
       scenery.update(frame.x, frame.y);
       signs.update(frame.x, frame.y);
       here = [frame.x, frame.y];

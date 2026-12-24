@@ -1254,6 +1254,13 @@ body,
   gap: 6px;
 }
 
+/* Map and model credits sit above the playback bar, not over its buttons. */
+@media (min-width: 761px) {
+  .drive-map .maplibregl-ctrl-bottom-right {
+    bottom: 78px;
+  }
+}
+
 /* The road under the bus: what kind it is, then its name. */
 .drive-road {
   position: absolute;

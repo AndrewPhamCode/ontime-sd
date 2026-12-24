@@ -11,6 +11,7 @@ import {
   metres,
   paletteFor,
 } from './driveStyle';
+import { MODEL_CREDIT } from './credits';
 import { aimAt } from './camera';
 import { heightsFor } from './elevation';
 import { busOffset, lanePoint, signalsAlong, toLocal, toLonLat } from './lanes';
@@ -103,7 +104,7 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
       pitch: PITCH,
       // The camera is driven by the replay, so a drag or scroll would fight it.
       interactive: false,
-      attributionControl: { compact: true },
+      attributionControl: { compact: true, customAttribution: MODEL_CREDIT },
       maxPitch: 75,
     });
 
