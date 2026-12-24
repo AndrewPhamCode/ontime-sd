@@ -80,6 +80,18 @@ class TripData:
     track: list[TrackPoint]
     # stop_sequence -> (arrived_at, ping_gap_seconds)
     arrivals: dict[int, tuple[datetime, int | None]]
+    # For each track point, when the collector had it and every point before it:
+    # the running max of ingested_at. A ping's ts is the vehicle's clock and reaches
+    # us a median 43 s later (Dec 1), so choosing an origin by ts would use pings we
+    # did not have yet. None means "use ts" (tests that do not model ingestion).
+    available_at: list[datetime] | None = None
+
+    def origin_index(self, cutoff: datetime) -> int | None:
+        """The newest track point the collector had received by `cutoff`."""
+        if self.available_at is None:
+            return latest_index_at(self.track, cutoff)
+        index = bisect.bisect_right(self.available_at, cutoff) - 1
+        return index if index >= 0 else None
 
     def stop_index(self, sequence: int) -> int | None:
         sequences = [stop.sequence for stop in self.stops]
@@ -112,7 +124,7 @@ order by shape_id, shape_pt_sequence
 """
 
 _PINGS_SQL = """
-select trip_id, vehicle_id, ts, lat, lon
+select trip_id, vehicle_id, ts, lat, lon, ingested_at
 from vehicle_positions
 where start_date = $1 and trip_id is not null and lat is not null and lon is not null
 order by trip_id, vehicle_id, ts
@@ -161,8 +173,13 @@ async def load_day(conn: asyncpg.Connection, day: date) -> dict[str, TripData]:
         labels[r["trip_id"]][r["stop_sequence"]] = (r["arrived_at"], r["ping_gap_seconds"])
 
     pings: dict[tuple[str, str], list[Ping]] = defaultdict(list)
+    ingested: dict[tuple[str, str], dict[datetime, datetime]] = defaultdict(dict)
     for r in await conn.fetch(_PINGS_SQL, day):
-        pings[(r["trip_id"], r["vehicle_id"])].append(Ping(r["ts"], r["lat"], r["lon"]))
+        key = (r["trip_id"], r["vehicle_id"])
+        pings[key].append(Ping(r["ts"], r["lat"], r["lon"]))
+        seen = ingested[key].get(r["ts"])
+        if seen is None or r["ingested_at"] < seen:
+            ingested[key][r["ts"]] = r["ingested_at"]
 
     out: dict[str, TripData] = {}
     for row in trips:
@@ -184,7 +201,23 @@ async def load_day(conn: asyncpg.Connection, day: date) -> dict[str, TripData]:
             stops=trip_stops,
             track=track,
             arrivals=labels.get(trip_id, {}),
+            available_at=available_times(track, ingested[(trip_id, row["vehicle_id"])]),
         )
+    return out
+
+
+def available_times(track: list[TrackPoint], ingested: dict[datetime, datetime]) -> list[datetime]:
+    """When each track point, and every point before it, had been received.
+
+    A running max, so it never decreases and the origin's whole history is known
+    by the time the origin is: the dwell and speed look back over earlier points.
+    """
+    out: list[datetime] = []
+    latest: datetime | None = None
+    for point in track:
+        at = ingested.get(point.ts, point.ts)
+        latest = at if latest is None or at > latest else latest
+        out.append(latest)
     return out
 
 
@@ -241,16 +274,16 @@ def predict_context(
 ) -> tuple[datetime, np.ndarray] | None:
     """(origin time, features) for one evaluation row, or None if there is no origin.
 
-    The origin is the newest track point at or before the row's cutoff. Nothing
-    after the cutoff is read: the track is causal, and the cutoff only selects
-    which point to start from.
+    The origin is the newest track point the collector had RECEIVED by the row's
+    cutoff (ingested_at, not the vehicle's ts). Nothing after the cutoff is read:
+    the track is causal, and the cutoff only selects which point to start from.
     """
     if trip is None:
         return None
     target = trip.stop_index(context.target_sequence)
     if target is None:
         return None
-    index = latest_index_at(trip.track, context.prediction_instant)
+    index = trip.origin_index(context.prediction_instant)
     if index is None:
         return None
     origin = origin_from_track(trip.track, index, trip.stops)

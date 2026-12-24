@@ -107,3 +107,30 @@ def test_a_prediction_in_the_past_is_pulled_up_to_the_cutoff() -> None:
 
     assert clamp(T0, 30.0, cutoff) == cutoff
     assert clamp(T0, 300.0, cutoff) == T0 + timedelta(seconds=300)
+
+
+def test_origin_is_the_newest_ping_received_by_the_cutoff_not_the_newest_stamped():
+    """A ping stamped before the cutoff but received after it was not known yet."""
+    from ontime_sd.model_gps import available_times
+
+    trip = _trip()
+    lag = timedelta(seconds=43)
+    trip.available_at = available_times(trip.track, {p.ts: p.ts + lag for p in trip.track})
+    cutoff = trip.track[5].ts + timedelta(seconds=1)
+
+    origin_ts, _ = predict_context(_context(cutoff), trip, MEANS, {"route-1": 0})
+
+    assert origin_ts + lag <= cutoff
+    assert origin_ts < trip.track[5].ts
+
+
+def test_availability_never_goes_backwards():
+    """An early ping received late holds back every later point, whose look back needs it."""
+    from ontime_sd.model_gps import available_times
+
+    trip = _trip()
+    late = {trip.track[2].ts: trip.track[2].ts + timedelta(seconds=300)}
+    times = available_times(trip.track, late)
+
+    assert times == sorted(times)
+    assert times[3] >= trip.track[2].ts + timedelta(seconds=300)
