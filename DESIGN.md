@@ -3172,3 +3172,60 @@ then needs a model trained by the new code before it can switch.
 **In an interview.** "A model is not just the weights. It is the weights plus the
 statistics its features were computed from, and loading it with different ones fails
 silently, so the file refuses to load instead."
+
+
+## ADR-0069: Predict from the newest GPS ping instead of the last confirmed stop
+
+**Status.** Provisional: the protocol below was committed before the first run.
+
+**Problem.** The Phase 5 model predicts from an anchor, the last stop the trip was
+confirmed to have reached. On 2026-11-25, sampled across about 12,000 scored rows,
+the anchor was a median of 73 to 87 seconds old at the moment of prediction (p90
+200 s at one minute out, 483 s at twenty), while the newest GPS ping was a median
+of 15 seconds old (p90 about 41 s) and existed for every row. At one minute out the
+anchor is older than the time left, which is why about 10% of one minute predictions
+land in the past and are pinned to the cutoff. That day uses GPS merged from two
+collectors, so it is denser than usual and these ages are on the fresh side.
+
+**Decision under test.** `lgbm_gps` (`ontime_sd/model_gps.py`): the same LightGBM
+setup, predicting the time from the newest track point at or before the cutoff to
+the target stop. Features (`ontime_sd/gps_features.py`): distance still to go, stops
+ahead, scheduled time remaining from the bus's position, delay at that position, the
+terminal hold (ADR-0059), whether the bus is standing at a stop and for how long,
+speed over the last two minutes of movement, the historical time for the rest of the
+current segment plus the segments after it, and the existing time, route and progress
+features.
+
+**Leakage, each rule with a test.**
+- Only track points at or before the cutoff. `build_track` is causal, so a track cut
+  at a point equals one built from the pings up to it.
+- No feature is given the prediction instant; in the evaluation it equals arrival
+  minus horizon (ADR-0044). The function's signature does not take it.
+- Training origins are a hash of the trip and the point's index, and targets a hash
+  of the origin and stop. Neither sees an arrival, so the sample cannot lean toward
+  easy labels or learn the 1, 5, 10, 20 minute grid.
+- Segment means fit through the last training day, checked against the test window.
+
+**Noise from a bus standing at a stop.** Offsets are monotonic, so GPS wobble at a
+stop does not move the bus backwards. A run of points within the dwell radius of one
+stop marks the bus as at that stop, with the time it has waited so far. Steps inside
+that run are left out of the speed, so waiting does not read as a slow bus; a bus
+that has only waited has no speed (missing, not zero).
+
+**Protocol, fixed before running.**
+- Data: the local database, where GPS pings exist (Nov 22 on).
+- Train Nov 23 to 29, test Nov 30 to Dec 6, both models on the same days with the
+  same code otherwise: `lgbm_ref` (the current model, 7 day window) and `lgbm_gps`.
+- Scored on rows where MTS, `lgbm_ref` and `lgbm_gps` all have a prediction, label
+  filter `ping_gap_seconds <= 180`, `has_all_horizons`.
+- **Adopt for a second test** if `lgbm_gps` has lower MAE at 3 or more of the 4
+  horizons and is no more than 1 second worse at any. Otherwise it is recorded here
+  as not working.
+- Reported either way: MAE and p90 per horizon, the share of one minute rows pinned
+  to the cutoff for each model, and the importance of the at-stop features.
+- Nothing is tuned on the test week. If it passes, the second test is a later week
+  with the expanding window before the weekly job changes.
+
+**Known limits of this test.** One week, merged GPS (denser than the clean weeks
+in the README headline), and a 7 day training window. It compares model with model on
+the same rows; it is not a new headline against MTS.
