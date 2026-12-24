@@ -139,6 +139,15 @@ data "aws_iam_policy_document" "trainer" {
     resources = [aws_s3_bucket.handoff.arn]
   }
 
+  # Write saved models, and nothing else in that bucket: no delete, no list.
+  # Versioning keeps anything overwritten. ADR-0067.
+  statement {
+    sid       = "SaveModels"
+    effect    = "Allow"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.models.arn}/models/*"]
+  }
+
   # Run a shell command on the collector, and only the collector. The document is
   # AWS's own AWS-RunShellScript; the instance is named, not wildcarded.
   #

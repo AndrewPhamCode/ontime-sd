@@ -68,11 +68,14 @@ jobs:
           ROLE_ARN: ${{ vars.TRAINER_ROLE_ARN }}
           HANDOFF_BUCKET: ${{ vars.HANDOFF_BUCKET }}
           COLLECTOR_INSTANCE_ID: ${{ vars.COLLECTOR_INSTANCE_ID }}
+          MODELS_BUCKET: ${{ vars.MODELS_BUCKET }}
         run: |
           missing=""
           [ -n "$ROLE_ARN" ] || missing="$missing TRAINER_ROLE_ARN"
           [ -n "$HANDOFF_BUCKET" ] || missing="$missing HANDOFF_BUCKET"
           [ -n "$COLLECTOR_INSTANCE_ID" ] || missing="$missing COLLECTOR_INSTANCE_ID"
+          # Only a real run keeps the model, so only a real run needs the bucket.
+          [ -n "$MODELS_BUCKET" ] || [ "$DRY_RUN" = 1 ] || missing="$missing MODELS_BUCKET"
           if [ -n "$missing" ]; then
             echo "::error::not configured, missing repository variables:$missing"
             exit 1
@@ -108,6 +111,7 @@ jobs:
         env:
           HANDOFF_BUCKET: ${{ vars.HANDOFF_BUCKET }}
           COLLECTOR_INSTANCE_ID: ${{ vars.COLLECTOR_INSTANCE_ID }}
+          MODELS_BUCKET: ${{ vars.MODELS_BUCKET }}
         # Peak memory is the open question on a 16 GB runner shared with the
         # scratch Postgres, so the whole machine is sampled, not just this
         # process tree. Printed on every run, so a creep towards the limit

@@ -3116,3 +3116,59 @@ missing one, so a quiet repository could stop training silently.
 **In an interview.** "The job did not need AWS compute, only AWS access. It runs on
 a free 16 GB runner with a role that can export, load and nothing else, and it is a
 dry run until I have watched it."
+
+
+## ADR-0067: Each weekly model is saved to S3 with everything it needs to predict again
+
+**Status.** Provisional, until a real weekly run has uploaded one.
+
+**Problem.** Every model was trained, used once to score its test week, and thrown
+away. Only its predictions and a `model_runs` row survived. Scored against the same
+arrivals, the expanding-window model beats what the site shows at every horizon
+(Nov 9 to 22, MAE seconds, site vs model: 62.2 vs 31.8 at 1 minute, 72.2 vs 59.3 at
+5, 82.2 vs 79.5 at 10, 116.9 vs 107.4 at 20; the site's bias was built only from
+weeks before each test week). Serving it live needs the model back first.
+
+**Decision.** `ontime-model --save-model DIR` writes the model as a directory, and
+the weekly job uploads it to a new bucket, `ontime-sd-models-*`, under
+`models/<test week>/<run>/`.
+
+- *What is saved.* The booster (`model.txt`, LightGBM's text format), the
+  `segment_stats` rows its means were built from, the route codes it was trained
+  with, and a manifest: windows, params, round count, MAE by horizon, feed version,
+  LightGBM version, git commit and the sha256 of each file. The booster alone is not
+  enough: a model given different segment means or route codes still returns
+  numbers, just wrong ones.
+- *Loading refuses rather than guesses.* `load_artifact` rejects a file that does
+  not match its hash, a feature list that is not this code's, a booster whose own
+  feature names differ, and an unknown format version. The segment means are rebuilt
+  by the same `means_from_rows` the training path uses, so the fallbacks cannot
+  drift.
+- *Order.* The model uploads before the load and `models/latest.json` is written
+  only after the load commits. Once a week loads it is never trained again, so a
+  model uploaded after the load could be lost for good. A model whose load failed
+  stays in its own prefix, unreferenced.
+- *Access.* The trainer may only `PutObject` under `models/`. No list, no delete;
+  versioning keeps anything overwritten. `model_runs.params.model_sha256` names the
+  exact file a row describes.
+- *Dry runs* save the model locally and print its size, so the save path is tested
+  without uploading.
+
+**Rejected.**
+
+- *The handoff bucket.* Everything there expires in 7 days by design.
+- *Pickling the Python objects.* Ties the file to the Python and library versions
+  and can run code on load. LightGBM's text format and CSV can be read by anything.
+- *Saving only the booster and refitting the segment means at serving time.* The
+  means would differ from the ones the model was trained against.
+- *A `model_artifacts` table in Postgres.* The collector's disk is the scarce
+  resource, and a model is a file, not rows to query.
+
+**What breaks at scale.** Nothing soon: one model is a few MB, one a week. The
+manifest's feature list ties a model to the code that built it, so any change to
+`FEATURE_NAMES` makes every older model unloadable. That is intended, but serving
+then needs a model trained by the new code before it can switch.
+
+**In an interview.** "A model is not just the weights. It is the weights plus the
+statistics its features were computed from, and loading it with different ones fails
+silently, so the file refuses to load instead."
