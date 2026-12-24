@@ -500,3 +500,80 @@ def test_thresholds_depend_only_on_counts_and_dates() -> None:
     a = keep_thresholds(counts, max(counts), 28.0, 10_000_000)
     b = keep_thresholds(dict(counts), max(counts), 28.0, 10_000_000)
     assert a == b
+
+
+# --- storing predictions -----------------------------------------------------
+
+
+async def _mts_rows(conn: asyncpg.Connection, sequences: range) -> None:
+    for sequence in sequences:
+        await conn.execute(
+            """
+            insert into prediction_errors (
+                start_date, trip_id, stop_sequence, horizon_minutes, source,
+                feed_version, stop_id, route_id, arrived_at, predicted_arrival,
+                predicted_at, error_seconds, abs_error_seconds, ping_gap_seconds,
+                service_minute, is_weekend, has_all_horizons)
+            values ($1, $2, $3, 1, 'mts', $4, 'stop-x', 'route-1', $5::timestamptz, $5::timestamptz,
+                    $5::timestamptz - interval '1 minute', 0, 0, 30, 720, false, true)
+            """,
+            TEST_DAY,
+            TRIP,
+            sequence,
+            VERSION,
+            NOON + timedelta(days=1, minutes=sequence),
+        )
+
+
+def _stored(sequence: int, seconds_late: int) -> object:
+    from ontime_sd.model import Prediction
+
+    arrived = NOON + timedelta(days=1, minutes=sequence)
+    context = replace(
+        _context(anchor_arrived_at=arrived - timedelta(minutes=5)),
+        start_date=TEST_DAY,
+        target_sequence=sequence,
+        horizon_minutes=1,
+        actual_arrived_at=arrived,
+    )
+    return Prediction(context, arrived + timedelta(seconds=seconds_late))
+
+
+async def test_predictions_are_stored_in_chunks_and_all_arrive(
+    conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chunked so no single insert grows with the week, without losing a row."""
+    import ontime_sd.model as model
+
+    await _schedule(conn)
+    await _mts_rows(conn, range(1, 6))
+    monkeypatch.setattr(model, "STORE_CHUNK_ROWS", 2)
+
+    written = await model.store_predictions(
+        conn, "lgbm", [_stored(sequence, 30) for sequence in range(1, 6)]
+    )
+
+    assert written == 5
+    errors = await conn.fetch(
+        "select error_seconds from prediction_errors where source = 'lgbm' order by stop_sequence"
+    )
+    assert [row["error_seconds"] for row in errors] == [30] * 5
+
+
+async def test_a_failed_chunk_leaves_none_of_the_week_behind(
+    conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Still all or nothing: a half-stored week would be scored as if it were whole."""
+    import ontime_sd.model as model
+
+    await _schedule(conn)
+    await _mts_rows(conn, range(1, 6))
+    monkeypatch.setattr(model, "STORE_CHUNK_ROWS", 2)
+
+    with pytest.raises(asyncpg.CheckViolationError):
+        await model.store_predictions(
+            conn, "not-a-source", [_stored(sequence, 30) for sequence in range(1, 6)]
+        )
+
+    remaining = await conn.fetchval("select count(*) from prediction_errors where source <> 'mts'")
+    assert remaining == 0
