@@ -335,5 +335,49 @@ export function busOffset(
   const length = Math.min(SHIFT_LENGTH, Math.max(10, turn.distance - 15 - start));
   const over = ease((distance - start) / length);
   const backOver = 1 - ease((distance - turn.distance) / SHIFT_LENGTH);
-  return (lanes - 1) * LANE_WIDTH * Math.min(over, backOver);
+  // Never further left than the lanes that exist here: a turn pocket often opens only
+  // near the junction, and before it that far left is oncoming traffic.
+  let room = 0;
+  let samples = 0;
+  for (let d = distance - 30; d <= distance + 30; d += c.step) {
+    room += Math.max(0, c.lanes[sampleIndex(c, d)]! - 1);
+    samples += 1;
+  }
+  const most = Math.min(lanes - 1, room / samples, c.lanes[sampleIndex(c, distance)]! - 1);
+  return Math.max(0, most) * LANE_WIDTH * Math.min(over, backOver);
+}
+
+/** Signals on the bus's own road, moved from the junction point OSM records to the
+ *  right kerb, where a driver would see the pole. `reach` spans the lanes going our way. */
+export function signalsAlong(
+  c: Corridor,
+  points: readonly (readonly [number, number])[],
+): (LanePoint & { reach: number })[] {
+  const NEAR = 14;
+  const SAME_JUNCTION = 45;
+  // Points by coarse cell: thousands of signals against thousands of samples.
+  const cells = new Map<string, (readonly [number, number])[]>();
+  const id = (x: number, y: number) => `${Math.floor(x / 25)},${Math.floor(y / 25)}`;
+  for (const p of points) {
+    const k = id(p[0], p[1]);
+    cells.set(k, [...(cells.get(k) ?? []), p]);
+  }
+  const out: (LanePoint & { reach: number })[] = [];
+  let last = -Infinity;
+  for (let i = 0; i < c.x.length; i += 1) {
+    const d = i * c.step;
+    if (c.lanes[i] === 0 || d - last < SAME_JUNCTION) continue;
+    const [x, y] = [c.x[i]!, c.y[i]!];
+    let hit = false;
+    for (let dx = -25; dx <= 25 && !hit; dx += 25)
+      for (let dy = -25; dy <= 25 && !hit; dy += 25)
+        hit = (cells.get(id(x + dx, y + dy)) ?? []).some(
+          (p) => Math.hypot(p[0] - x, p[1] - y) < NEAR,
+        );
+    if (!hit) continue;
+    last = d;
+    const kerb = LANE_WIDTH / 2 + 1.6;
+    out.push({ ...lanePoint(c, d, -kerb), reach: kerb + (c.lanes[i]! - 0.5) * LANE_WIDTH });
+  }
+  return out;
 }

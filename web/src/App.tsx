@@ -108,7 +108,7 @@ function Shell() {
           modified={modified}
         />
       ) : tab === 'drive' ? (
-        <Drive />
+        <Drive day={theme === 'light'} />
       ) : (
         <div className="scroll-area">
           <Analysis onOpenSettings={() => setSettingsOpen(true)} />

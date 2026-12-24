@@ -3221,7 +3221,7 @@ left the gaps visible."
 **Decision.** `lanes.ts` turns the matched road (ADR-0070) into one line, the centre of
 the rightmost lane, with the number of lanes to its left. The bus, its path ribbon and
 the lane lines are all placed from it. The bus is drawn at true size and the camera
-comes closer instead (zoom 19.9 at rest, 18.9 at 65 mph). A bright ribbon covers the
+comes closer instead (zoom 20.3 at rest, 19.2 at 65 mph). A bright ribbon covers the
 150 m ahead, and chevrons stand at a corner the bus is about to take.
 
 **Why.** The GTFS shape is one line near the middle of the street, so a bus drawn on it
@@ -3284,3 +3284,39 @@ model however many cars there are.
 **In an interview.** "The bus is evidence and the cars are scenery, and the screen says
 which is which. The dependency only goes one way, so the simulation cannot touch a
 number."
+
+
+## ADR-0073: Drive has a daylight look, with trees, signals and stops standing up
+
+**Status:** Accepted
+
+**Decision.** Drive follows the app's theme: daylight for light, the instrument cluster
+look (ADR-0057) for dark. Trees, traffic signals and bus stop signs are 3D instances in
+the Three.js scene. One `Palette` object holds every colour for a look.
+
+**What is real.** Tree, signal and stop positions come from OpenStreetMap and the MTS
+schedule; the shapes are generic. OSM puts a signal at the middle of the junction, so
+the pole is moved to the bus's right kerb, one per junction. **The lamps are drawn
+unlit**, because nothing we collect says what colour a signal was.
+
+**The light is a theme, not the time of day.** Many replays run after sunset and will
+still show in daylight in the light theme. The HUD clock is the true time.
+
+**A MapLibre limit.** Its sky is placed without allowing for the camera padding that
+puts the bus in the lower third, and came out as a strip along the top. The sky is a CSS
+gradient behind the transparent canvas instead.
+
+**Rejected.** Google Photorealistic 3D Tiles: 1,000 free sessions a month and then
+$6 per 1,000 on a public page, and our lanes and cars would sit on top of parked cars
+baked into the imagery. Generated video, as in Tesla's Reality View: it is made from the
+car's cameras, and we have no footage. Shadow maps: vehicles get a soft contact patch,
+which is most of the effect for almost none of the cost.
+
+**Limits.** Tree cover is only what OSM mappers have added, so some streets look bare.
+Buildings are plain blocks. Overpasses are drawn flat, at ground level.
+
+**Measured.** 165 frames a second on the development laptop at 1400 by 850, at both 5x
+and 30x playback. Not measured on a phone.
+
+**In an interview.** "I asked how close to Tesla's view I could get honestly. Positions I
+have are real, things I do not have are either labelled as simulated or left blank."

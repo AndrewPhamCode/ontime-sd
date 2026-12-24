@@ -10,7 +10,7 @@ import { useApi } from '../lib/useApi';
 
 /** Drive mode: a recorded trip replayed from a chase camera, with what MTS and
  *  our model predicted for each stop shown against what actually happened. */
-export function Drive() {
+export function Drive({ day }: { day: boolean }) {
   const trips = useApi(() => api.replayTrips());
   const [chosen, setChosen] = useState<ReplayTripSummary | null>(null);
   const current = chosen ?? trips.data?.[0] ?? null;
@@ -36,11 +36,18 @@ export function Drive() {
   const onFrame = useCallback((t: number, dt: number) => mapRef.current?.update(t, dt), []);
   const replay = useReplay(model?.track.start ?? 0, model?.track.end ?? 0, onFrame);
 
+  const time = useRef(0);
+  time.current = replay.t;
+  const now = useCallback(() => time.current, []);
+
   const empty = !trips.loading && (trips.data?.length ?? 0) === 0;
 
   return (
-    <div className="drive">
+    <div className={day ? 'drive drive-day' : 'drive'}>
       <DriveMap
+        key={day ? 'day' : 'night'}
+        day={day}
+        now={now}
         ref={mapRef}
         model={model}
         road={road}
