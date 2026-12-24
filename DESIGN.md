@@ -3176,7 +3176,7 @@ silently, so the file refuses to load instead."
 
 ## ADR-0069: Predict from the newest GPS ping instead of the last confirmed stop
 
-**Status.** Provisional: the protocol below was committed before the first run.
+**Status.** Provisional: passed the first test (2026-12-24); a second test decides.
 
 **Problem.** The Phase 5 model predicts from an anchor, the last stop the trip was
 confirmed to have reached. On 2026-11-25, sampled across about 12,000 scored rows,
@@ -3229,3 +3229,42 @@ that has only waited has no speed (missing, not zero).
 **Known limits of this test.** One week, merged GPS (denser than the clean weeks
 in the README headline), and a 7 day training window. It compares model with model on
 the same rows; it is not a new headline against MTS.
+
+**Result, 2026-12-24. Passed the first test.** Rows: 649,068 / 641,305 / 625,848 /
+567,221 at 1 / 5 / 10 / 20 minutes, `scripts/gps_vs_anchor.sql`. MAE in seconds:
+
+| horizon | MTS clamped | lgbm_ref | lgbm_gps | gps - ref | p90 ref / gps | pinned ref / gps |
+|---|---|---|---|---|---|---|
+| 1 | 69.3 | 30.2 | 28.8 | -1.5 | 60 / 60 | 10.2% / 3.8% |
+| 5 | 91.3 | 58.2 | 53.5 | -4.7 | 123 / 113 | 0.8% / 0.2% |
+| 10 | 108.3 | 81.6 | 74.2 | -7.4 | 171 / 158 | 0.5% / 0.1% |
+| 20 | 135.2 | 116.9 | 107.4 | -9.5 | 254 / 233 | 0.2% / 0.0% |
+
+Lower at 4 of 4 horizons, so the rule's "3 or more, no more than 1 s worse" holds.
+
+**A leak found in the first run, and fixed before this result.** The first run chose
+the origin by the ping's `ts`, the vehicle's clock. The collector receives a ping a
+median 43 s later (p90 56 s, p99 66 s, measured on Dec 1), so origins used pings not
+yet received at the cutoff. That run beat `lgbm_ref` by 7.5 / 8.1 / 10.0 / 11.3 s and
+is discarded. The origin is now the newest point received by the cutoff, using the
+running max of `ingested_at` so the dwell and speed look back is also received
+(tests: `test_origin_is_the_newest_ping_received_by_the_cutoff_not_the_newest_stamped`,
+`test_availability_never_goes_backwards`). 4,439 rows had no received ping and were
+dropped, along with their stale rows from the first run.
+
+**The same flaw is in the anchor model, so this comparison is conservative.**
+`anchor_known_at` is the arrival plus its ping gap, also on the vehicle clock, so
+`lgbm_ref`, the production `lgbm` and the README headline assume the confirming ping
+about 43 s before it was received. `lgbm_ref` keeps that head start here. Correcting it
+is a separate change and will lower the headline gain over MTS by an amount not yet
+measured.
+
+**Where the gain comes from.** It grows with the horizon (1.5 s at 1 minute, 9.5 s at
+20), and pinned one minute rows fall from 10.2% to 3.8%. Of the at-stop features,
+`dwell_seconds` (gain 0.12M), `hold_seconds` (0.12M) and `at_stop` (0.05M) rank low
+against `segment_sum_seconds` (31.4M), `scheduled_remaining_seconds` (5.6M) and
+`delay_seconds` (2.4M): the win is mostly the fresher position and delay, not the
+stop handling. Speed, which excludes dwell, ranks 7th (0.32M).
+
+**Next.** The second test: a later week, expanding window on both, after the
+`anchor_known_at` fix, so neither model is given pings early.
