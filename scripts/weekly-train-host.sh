@@ -6,6 +6,9 @@
 # .github/workflows/weekly-train.yml on a GitHub runner. Either caller reports the
 # outcome, so this script only has to exit non-zero on any failure.
 #
+# MODELS_BUCKET is where each trained model is kept (ADR-0067). Required for a
+# real run, not for a dry run, which saves the model locally and uploads nothing.
+#
 # DRY_RUN=1 does everything except step 6: it reads from the collector, trains
 # and builds the load, but never writes to the collector. Use it for the first
 # run on a new host, to measure the export's cost and the job's peak memory.
@@ -32,7 +35,10 @@ set -euo pipefail
 : "${HANDOFF_BUCKET:?}" "${COLLECTOR_INSTANCE_ID:?}"
 DRY_RUN="${DRY_RUN:-0}"
 [[ "$DRY_RUN" == 0 || "$DRY_RUN" == 1 ]] || { echo "error: DRY_RUN must be 0 or 1" >&2; exit 1; }
-[[ "$DRY_RUN" == 1 ]] && echo "==> dry run: nothing will be written to the collector"
+[[ "$DRY_RUN" == 1 ]] && echo "==> dry run: nothing will be written to the collector or to S3 models"
+if [[ "$DRY_RUN" == 0 ]]; then
+  : "${MODELS_BUCKET:?a real run needs MODELS_BUCKET, so the model it trains is kept}"
+fi
 B="$HANDOFF_BUCKET"
 C="$COLLECTOR_INSTANCE_ID"
 RUN="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -223,12 +229,13 @@ while read -r TRAIN_FROM TRAIN_TO TEST_FROM TEST_TO; do
   # window TRAIN_FROM (7 days) from ontime-weekly is the eligibility rule and the
   # README baseline, not the training set. ADR-0061.
   # shellcheck disable=SC2086
-  uv run ontime-model --train-from "$FIRST_COLLECTED" --train-to "$TRAIN_TO" \
-    --test-from "$TEST_FROM" --test-to "$TEST_TO" $TRAIN_ARGS
-
-  echo "==> building the load for $TEST_FROM..$TEST_TO"
   STAGE="$WORK/load-$TEST_FROM"
   mkdir -p "$STAGE"
+  uv run ontime-model --train-from "$FIRST_COLLECTED" --train-to "$TRAIN_TO" \
+    --test-from "$TEST_FROM" --test-to "$TEST_TO" $TRAIN_ARGS --save-model "$STAGE/model"
+  echo "    saved model: $(du -sh "$STAGE/model" | cut -f1), sha256 $(jq -r '.files["model.txt"]' "$STAGE/model/manifest.json" | cut -c1-12)"
+
+  echo "==> building the load for $TEST_FROM..$TEST_TO"
   $LOCAL -c "\\copy (
       select source, train_from, train_to, test_from, test_to, train_rows, test_rows,
              features, params, mae_by_horizon, notes
@@ -315,9 +322,25 @@ SQL
     echo "==> dry run: built the load for $TEST_FROM..$TEST_TO ($(wc -l < "$STAGE/scored.csv" | tr -d ' ') rows), not loading it"
     continue
   fi
+  # The model goes up BEFORE the load. Once the load commits, model_runs has the
+  # week and it is never trained again, so a model uploaded after a load that
+  # then failed to upload would be lost for good. Each run gets its own prefix,
+  # so a retried week never overwrites an earlier model.
+  MODEL_PFX="models/$TEST_FROM/$RUN"
+  aws s3 cp "$STAGE/model" "s3://$MODELS_BUCKET/$MODEL_PFX/" --recursive --only-show-errors
+  echo "    model uploaded to s3://$MODELS_BUCKET/$MODEL_PFX/"
+
   aws s3 cp "$STAGE/load.sql.gz" "s3://$B/$PFX/load-$TEST_FROM.sql.gz" --only-show-errors
   echo "==> loading $TEST_FROM..$TEST_TO on the collector"
   ssm_run "set -euo pipefail; aws s3 cp s3://$B/$PFX/load-$TEST_FROM.sql.gz - | gunzip | $REMOTE_PSQL -t -A" | sed 's/^/    /'
+
+  # Only a model whose week loaded becomes "latest". A model uploaded for a load
+  # that failed stays in its own prefix, unreferenced, for debugging.
+  jq -n --arg test_from "$TEST_FROM" --arg prefix "$MODEL_PFX" --arg run "$RUN" \
+     --arg sha256 "$(jq -r '.files["model.txt"]' "$STAGE/model/manifest.json")" \
+     '{test_from: $test_from, prefix: $prefix, run: $run, model_sha256: $sha256}' \
+    | aws s3 cp - "s3://$MODELS_BUCKET/models/latest.json" --only-show-errors
+  echo "    models/latest.json now points at $MODEL_PFX"
 done < "$WORK/windows.txt"
 
 echo "==> done"
