@@ -1219,6 +1219,12 @@ body,
   gap: 6px;
 }
 
+/* The bus is at a stop: the card says so in the colour of the glow on the road. */
+.drive-next[data-at-stop] {
+  background: rgba(11, 78, 162, 0.92);
+  border-color: rgba(127, 209, 255, 0.7);
+}
+
 .drive-next > strong {
   font-size: 18px;
   line-height: 1.2;

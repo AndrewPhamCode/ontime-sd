@@ -177,7 +177,14 @@ export class RoadIndex {
   }
 
   /** Whether some other road's surface covers (x, y) with a height in the range. */
-  covered(x: number, y: number, own: Road, low: number, high: number, grow = 0): boolean {
+  covered(
+    x: number,
+    y: number,
+    own: Road | null,
+    low: number,
+    high: number,
+    grow = 0,
+  ): boolean {
     const [cx, cy] = [Math.floor(x / CELL), Math.floor(y / CELL)];
     for (let i = cx - 1; i <= cx + 1; i += 1) {
       for (let j = cy - 1; j <= cy + 1; j += 1) {

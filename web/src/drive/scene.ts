@@ -14,6 +14,7 @@ import type { Frame } from './lanes';
 import { createRoadLayer } from './roadLayer';
 import type { Road } from '../lib/roads';
 import { createBuildingLayer } from './buildingLayer';
+import { createHazards, createStopBays, type BayPlace } from './stopBay';
 import { createSignBoards } from './signBoards';
 import type { ExitSign } from './signs';
 import { createScenery, type Scenery } from './scenery';
@@ -65,6 +66,9 @@ export interface SceneFrame {
   /** The view jumped here, as after a seek, rather than driving. */
   jumped: boolean;
   trolley: boolean;
+  /** The stop ahead or being served, as an index into `setStops`, or -1. */
+  stop: number;
+  atStop: boolean;
   /** The road ahead, nearest first. */
   ribbon: readonly ScenePoint[];
   turn: TurnSign | null;
@@ -219,6 +223,8 @@ export interface DriveScene {
   setScenery: (scenery: Scenery) => void;
   /** Which tiles to read buildings from. Drawn until the next call. */
   setBuildings: (frame: Frame, tileUrl: string) => void;
+  /** Call after `setRoads`: a kerb is not laid across a road. */
+  setStops: (stops: readonly BayPlace[]) => void;
   setSigns: (signs: readonly ExitSign[]) => void;
   setRoads: (roads: readonly Road[], heights: RoadHeights, frame: Frame) => void;
 }
@@ -257,6 +263,9 @@ export function createDriveScene(day: boolean, palette: Palette): DriveScene {
   const scenery = createScenery();
   const roads = createRoadLayer(palette);
   const signs = createSignBoards();
+  const bays = createStopBays(palette);
+  const busHazards = createHazards(2.5, BUS_LENGTH);
+  bus.add(busHazards.group);
   const buildings = createBuildingLayer(day, () => map?.triggerRepaint());
   // Turned to the road's slope first and its heading second.
   vehicle.rotation.order = 'ZXY';
@@ -264,6 +273,7 @@ export function createDriveScene(day: boolean, palette: Palette): DriveScene {
     buildings.group,
     roads.group,
     signs.group,
+    bays.group,
     scenery.group,
     ribbon.mesh,
     vehicle,
@@ -366,6 +376,8 @@ export function createDriveScene(day: boolean, palette: Palette): DriveScene {
       fleet?.update(cars);
       scenery.update(frame.x, frame.y);
       signs.update(frame.x, frame.y);
+      bays.update(frame.x, frame.y, frame.stop, frame.atStop);
+      busHazards.update(frame.atStop);
       here = [frame.x, frame.y];
       world.visible = true;
       map?.triggerRepaint();
@@ -376,6 +388,10 @@ export function createDriveScene(day: boolean, palette: Palette): DriveScene {
     },
     setBuildings(frame, tileUrl) {
       buildings.set(frame, tileUrl);
+      map?.triggerRepaint();
+    },
+    setStops(next) {
+      bays.set(next, roads.covers);
       map?.triggerRepaint();
     },
     setSigns(next) {

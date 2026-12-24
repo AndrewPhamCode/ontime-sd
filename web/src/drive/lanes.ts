@@ -431,3 +431,21 @@ export function signalsAlong(
   }
   return out;
 }
+
+/** How far right of its lane a stopped bus stands: enough for a car to pass it. */
+export const BAY_DEPTH = 2.9;
+/** Metres before and after the stop where the bay is at full depth, then its tapers. */
+export const BAY = { before: 10, after: 9, taperIn: 34, taperOut: 26 } as const;
+
+/** 0 in the lane, 1 fully in a bay. `bays` are the distances of the stops that have one. */
+export function bayAt(bays: readonly number[], distance: number): number {
+  let most = 0;
+  for (const at of bays) {
+    const d = distance - at;
+    const outside =
+      d < 0 ? (-d - BAY.before) / BAY.taperIn : (d - BAY.after) / BAY.taperOut;
+    const u = 1 - Math.max(0, Math.min(1, outside));
+    most = Math.max(most, u * u * (3 - 2 * u));
+  }
+  return most;
+}

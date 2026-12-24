@@ -148,6 +148,10 @@ export function createRoadLayer(colors: RoadColors) {
       }
       squares = [...byId.values()];
     },
+    /** Whether any road's surface is at ground level at a point. */
+    covers(x: number, y: number): boolean {
+      return context?.index.covered(x, y, null, -1, 1) ?? false;
+    },
     /** Place everything relative to a bus at (x, y). `all` builds every near square now,
      *  for a seek, where the choice is a short wait or a road that is not there. */
     update(x: number, y: number, all: boolean) {
