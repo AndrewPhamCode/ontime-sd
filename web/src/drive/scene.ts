@@ -6,6 +6,7 @@
  *  would snap vertices to a grid of a metre or more. */
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { createCarFleet, type CarPose } from './cars';
 import { placement, type Placement } from './placement';
 import { BUS_LENGTH, TROLLEY_LENGTH, buildBus, buildTrolley } from './vehicleLayer';
 
@@ -46,6 +47,8 @@ export interface SceneFrame {
   /** The road ahead, nearest first. */
   ribbon: readonly ScenePoint[];
   turn: TurnSign | null;
+  /** Simulated, unlike the vehicle. */
+  cars: readonly CarPose[];
 }
 
 const radians = (deg: number) => (deg * Math.PI) / 180;
@@ -214,8 +217,9 @@ export function createDriveScene(): DriveScene {
   vehicle.add(bus, trolley);
   const ribbon = createRibbon();
   const chevrons = createChevrons();
+  const fleet = createCarFleet(contactShadow(4.8, 1.9));
   const world = new THREE.Group();
-  world.add(ribbon.mesh, vehicle, chevrons.group);
+  world.add(fleet.group, ribbon.mesh, vehicle, chevrons.group);
   world.visible = false;
   scene.add(world);
 
@@ -286,6 +290,7 @@ export function createDriveScene(): DriveScene {
       trolley.visible = frame.trolley;
       ribbon.update(frame.ribbon);
       chevrons.update(frame.turn);
+      fleet.update(frame.cars);
       world.visible = true;
       map?.triggerRepaint();
     },

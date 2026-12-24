@@ -6,7 +6,9 @@ import { distanceAt, smoothBearing, speedAt } from '../lib/replay';
 import type { Road } from '../lib/roads';
 import { addRoads, addStreetFurniture, applyDriveStyle, metres } from './driveStyle';
 import { busOffset, lanePoint, toLonLat } from './lanes';
+import type { CarPose } from './cars';
 import { nextStopIndex, type DriveModel, type DriveRoad } from './model';
+import { BUS_LENGTH_M, Traffic, type BusState } from './traffic';
 import type { DriveScene, ScenePoint, TurnSign } from './scene';
 
 const BASEMAP = 'https://tiles.openfreemap.org/styles/dark';
@@ -28,6 +30,8 @@ const LOOK_AHEAD = 0.38;
 const RIBBON_METRES = 150;
 const RIBBON_STEP = 2;
 const TURN_SIGN_METRES = 140;
+// A frame is capped at 100 ms and playback at 30x, so a longer jump is a seek.
+const MAX_CATCH_UP_SECONDS = 4;
 const ROUTE_COLOR = 'rgba(77, 163, 255, 0.3)';
 
 export interface DriveMapHandle {
@@ -40,13 +44,15 @@ interface Props {
   /** Every road along the replayable routes, or null while loading. */
   roads: readonly Road[] | null;
   trolley: boolean;
+  /** Draw simulated cars around the bus. */
+  traffic: boolean;
 }
 
 /** The cinematic map: dark basemap, extruded buildings, a glowing route, and a
  *  camera that chases the bus. It owns no playback state. The clock calls
  *  `update(t)` every frame and everything here follows from that one number. */
 export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
-  { model, road, roads, trolley },
+  { model, road, roads, trolley, traffic },
   handle,
 ) {
   const container = useRef<HTMLDivElement | null>(null);
@@ -57,6 +63,9 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
   modelRef.current = model;
   const roadRef = useRef(road);
   roadRef.current = road;
+  const trafficOn = useRef(traffic);
+  trafficOn.current = traffic;
+  const cars = useRef<{ road: DriveRoad; traffic: Traffic; t: number } | null>(null);
   const camZoom = useRef(ZOOM_STOPPED);
   const camBearing = useRef<number | null>(null);
   const lastArgs = useRef<[number, number] | null>(null);
@@ -233,6 +242,48 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
     };
   }, []);
 
+  /** Bring the simulated cars up to replay time `t` and say where to draw them. */
+  const drawCars = (
+    t: number,
+    r: DriveRoad,
+    m: DriveModel,
+    distance: number,
+    place: (d: number, left: number) => ScenePoint,
+  ): CarPose[] => {
+    const left = (d: number) => busOffset(r.corridor, r.turns, m.stops, d);
+    const v = distanceAt(m.track, t + 500) - distanceAt(m.track, t - 500);
+    const bus: BusState = {
+      s: distance,
+      v,
+      left: left(distance),
+      leftSoon: left(distance + v * 4),
+      length: BUS_LENGTH_M,
+    };
+    let sim = cars.current;
+    const elapsed = sim ? (t - sim.t) / 1000 : 0;
+    if (!sim || sim.road !== r || elapsed < 0 || elapsed > MAX_CATCH_UP_SECONDS) {
+      // A new trip or a seek. Seeded by the trip's start, so it looks the same twice.
+      sim = { road: r, traffic: new Traffic(r.corridor, m.track.start / 1000), t };
+      sim.traffic.reset(bus);
+      cars.current = sim;
+    } else if (elapsed > 0) {
+      sim.traffic.step(bus, elapsed);
+      sim.t = t;
+    }
+    return sim.traffic.cars.map((car) => {
+      const p = place(car.s, car.left);
+      return {
+        x: p.x,
+        y: p.y,
+        heading: car.dir === 1 ? p.heading : p.heading + 180,
+        model: car.model,
+        paint: car.paint,
+        shown: car.shown,
+        braking: car.braking,
+      };
+    });
+  };
+
   const update = (t: number, dtMs: number) => {
     lastArgs.current = [t, dtMs];
     const instance = map.current;
@@ -261,10 +312,11 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
       (zoom - camZoom.current) * (fresh ? 1 : 1 - Math.exp(-dtMs / ZOOM_TAU_MS));
 
     if (scene.current) {
-      const relative = (d: number): ScenePoint => {
-        const p = placeAt(d);
+      const relativeTo = (d: number, left: number): ScenePoint => {
+        const p = lanePoint(corridor, d, left);
         return { x: p.x - here.x, y: p.y - here.y, heading: p.heading };
       };
+      const relative = (d: number) => relativeTo(d, busOffset(corridor, turns, m.stops, d));
       const ribbon: ScenePoint[] = [];
       const end = Math.min(corridor.length, distance + RIBBON_METRES);
       for (let d = distance + 4; d <= end; d += RIBBON_STEP) ribbon.push(relative(d));
@@ -286,7 +338,17 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
           ),
         };
       }
-      scene.current.update({ lon, lat, heading: here.heading, trolley, ribbon, turn });
+      const poses =
+        trafficOn.current && !trolley ? drawCars(t, r, m, distance, relativeTo) : [];
+      scene.current.update({
+        lon,
+        lat,
+        heading: here.heading,
+        trolley,
+        ribbon,
+        turn,
+        cars: poses,
+      });
     } else {
       (instance.getSource('bus') as maplibregl.GeoJSONSource | undefined)?.setData({
         type: 'Feature',
@@ -314,6 +376,12 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
   const updateRef = useRef(update);
   updateRef.current = update;
   useImperativeHandle(handle, () => ({ update: (t, dt) => updateRef.current(t, dt) }), []);
+
+  // Show or hide the cars at once, even while paused.
+  useEffect(() => {
+    cars.current = null;
+    if (lastArgs.current) updateRef.current(lastArgs.current[0], 0);
+  }, [traffic]);
 
   // New trip: load its road and stops, then put the camera at the start.
   useEffect(() => {

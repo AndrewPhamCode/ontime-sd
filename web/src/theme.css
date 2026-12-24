@@ -1229,6 +1229,36 @@ body,
   gap: 6px;
 }
 
+/* Says which part of the scene is not data. Always on screen with the cars. */
+.drive-sim {
+  position: absolute;
+  left: 16px;
+  bottom: 88px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px 8px 12px;
+  border-radius: 12px;
+  background: rgba(14, 20, 32, 0.78);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  cursor: pointer;
+}
+
+.drive-sim input {
+  accent-color: #4da3ff;
+}
+
+.drive-sim b {
+  display: block;
+  font-size: 13px;
+}
+
+.drive .drive-sim small {
+  text-transform: none;
+  letter-spacing: 0;
+}
+
 .drive-controls {
   position: absolute;
   left: 16px;
@@ -1335,6 +1365,17 @@ body,
     left: 16px;
     right: 16px;
     width: auto;
+  }
+
+  .drive-sim {
+    bottom: auto;
+    top: 150px;
+  }
+
+  .drive-turn {
+    left: auto;
+    right: 16px;
+    top: 16px;
   }
 
   .drive-speed {
