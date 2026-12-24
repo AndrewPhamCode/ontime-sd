@@ -147,9 +147,9 @@ it says so.
 - **`poll_log` records every poll, including skips and failures.** Without the
   successes there is no denominator, so coverage could not be measured, and a feed
   outage could not be told apart from a collector outage.
-- **Training never runs on the collection host.** Training once starved the
-  collector's CPU and cost ten minutes of data that cannot be recollected
-  ([ADR-0049](DESIGN.md)). The weekly job runs on a GitHub runner, and the
+- **Training never runs on the collection host.** Training once used all of the
+  collector's 2 GB of memory, starved the box until it had to be rebooted, and cost
+  about ten minutes of data that cannot be recollected ([ADR-0049](DESIGN.md)). The weekly job runs on a GitHub runner, and the
   collector only exports and loads, with no parallel workers, a 10 second lock
   timeout and a check afterwards that it missed no polls ([ADR-0066](DESIGN.md)).
 
