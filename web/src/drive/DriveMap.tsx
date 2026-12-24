@@ -428,6 +428,17 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
     if (lastArgs.current) updateRef.current(lastArgs.current[0], 1e6);
   }, [has3d, road, roads]);
 
+  useEffect(() => {
+    const instance = map.current;
+    if (!has3d || !scene.current || !instance || !road) return;
+    const tiles = (instance.getSource('openmaptiles') as { tiles?: string[] } | undefined)
+      ?.tiles;
+    if (!tiles?.[0]) return; // The plain blocks stay.
+    scene.current.setBuildings(road.corridor.frame, tiles[0]);
+    instance.setLayoutProperty('buildings-3d', 'visibility', 'none');
+    if (lastArgs.current) updateRef.current(lastArgs.current[0], 0);
+  }, [has3d, road]);
+
   // Stand the trees, signals and stop signs up once the scene, the trip and the file
   // have all arrived, in whichever order.
   useEffect(() => {

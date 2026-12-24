@@ -3313,7 +3313,7 @@ car's cameras, and we have no footage. Shadow maps: vehicles get a soft contact 
 which is most of the effect for almost none of the cost.
 
 **Limits.** Tree cover is only what OSM mappers have added, so some streets look bare.
-Buildings are plain blocks. Overpasses were drawn flat until ADR-0074.
+Buildings were plain blocks until ADR-0075, and overpasses flat until ADR-0074.
 
 **Measured.** 165 frames a second on the development laptop at 1400 by 850, at both 5x
 and 30x playback. Not measured on a phone.
@@ -3364,3 +3364,40 @@ gzipped for 13,672 roads); a whole city would need it split into tiles.
 
 **In an interview.** "The map knows what crosses what but not how high. I turned that order
 into heights with a graph search from the bridges."
+
+---
+
+## ADR-0075: Drive buildings keep their real footprint and get generated fronts
+
+**Status:** Accepted
+
+**Decision.** Drive reads building footprints and heights from the same OpenFreeMap tiles
+as the map and builds them in Three.js. Size and height pick a style: a hipped tile roof
+for a house, a shop front and parapet for a mid-size block, a glass grid for a tower. At
+night some windows are lit.
+
+**Real, and not.** Footprints and heights are the map's. Windows, colours, roofs and which
+lights are on are invented, seeded by position so a building looks the same every time.
+
+**Windows are drawn by a shader, not built.** Each wall stores only how far along and how
+high a point is, and the shader works out from that whether it is glass. A 40 storey tower
+costs the same few triangles as a shed. Far away, where a window is smaller than a pixel,
+the pattern fades to its average so it does not shimmer.
+
+**Rejected.** MapLibre's own extrusions: one flat colour per building, which is what looked
+flat. Google Photorealistic 3D Tiles: see ADR-0073. A free official 3D model of San Diego:
+we searched and found only paid ones. OSM's roof and colour tags: too rare here to matter
+(26 roof shapes on 1,331 downtown buildings, 1 colour on 3,634 along University Avenue).
+
+**Cost.** `pbf` and `@mapbox/vector-tile` became direct dependencies. MapLibre already
+shipped both. The tile is asked for a second time, but the browser has it cached.
+
+**What breaks at scale.** Buildings are made per 300 m square, at most one per frame, and
+dropped 1.5 km behind the bus. Past 1.1 km there are none, so the skyline is cut off there.
+Denser cities would need the work moved to a web worker.
+
+**Measured.** 165 frames a second downtown and in dense housing on the development laptop,
+longest frame 10 ms. Not measured on a phone.
+
+**In an interview.** "The shape is data and the front is decoration, and I say which is
+which."
