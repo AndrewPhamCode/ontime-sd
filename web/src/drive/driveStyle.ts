@@ -9,6 +9,8 @@
  *  thickness at every zoom; a metre width makes it a real 7 m street that grows as
  *  the camera comes down. */
 import type maplibregl from 'maplibre-gl';
+import type { Road } from '../lib/roads';
+import { roadFeatures } from './roadMarkings';
 
 export const GROUND = '#0c0f13';
 
@@ -18,6 +20,7 @@ const WOOD = '#0e1b16';
 const ROAD_FILL = '#2b3038';
 const ROAD_EDGE = '#454c57';
 const MARKING = 'rgba(214, 222, 234, 0.6)';
+const CENTRE_LINE = '#d9a92e';
 const RAIL = '#6a7380';
 
 /** Pixels per metre at zoom z at San Diego's latitude. At zoom 0 a 512 px world
@@ -38,8 +41,8 @@ export function metres(m: number): maplibregl.ExpressionSpecification {
     ['zoom'],
     10,
     m * pxPerMetre(10),
-    20,
-    m * pxPerMetre(20),
+    22,
+    m * pxPerMetre(22),
   ];
 }
 
@@ -60,6 +63,70 @@ const inClasses = (classes: string[]): maplibregl.ExpressionSpecification => [
   notTunnel,
   ['in', ['get', 'class'], ['literal', classes]],
 ];
+
+/** Like `metres`, for a width or offset held on each feature. */
+function metresOf(property: string, extra = 0): maplibregl.ExpressionSpecification {
+  const at = (zoom: number): maplibregl.ExpressionSpecification => [
+    '*',
+    ['+', ['get', property], extra],
+    pxPerMetre(zoom),
+  ];
+  return ['interpolate', ['exponential', 2], ['zoom'], 10, at(10), 22, at(22)];
+}
+
+/** Roads along the routes at their real width, with a line between every lane. Drawn
+ *  over the basemap's roads, which know a road's class but not its lanes. */
+export function addRoads(map: maplibregl.Map, roads: readonly Road[], before: string) {
+  if (roads.length === 0 || !map.getStyle() || map.getSource('drive-roads')) return;
+  map.addSource('drive-roads', { type: 'geojson', data: roadFeatures(roads) });
+  // The basemap's own markings are placed by class and would show through as extras.
+  for (const id of ['drive-lane-centre', 'drive-lane-edge--1', 'drive-lane-edge-1'])
+    if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', 'none');
+  const kind = (k: string): maplibregl.ExpressionSpecification => [
+    '==',
+    ['get', 'kind'],
+    k,
+  ];
+  for (const [id, extra, color] of [
+    ['drive-surface-edge', 2.2, ROAD_EDGE],
+    ['drive-surface', 1, ROAD_FILL],
+  ] as const) {
+    map.addLayer(
+      {
+        id,
+        type: 'line',
+        source: 'drive-roads',
+        filter: kind('surface'),
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: { 'line-color': color, 'line-width': metresOf('width', extra) },
+      },
+      before,
+    );
+  }
+  for (const [name, color, width, dash] of [
+    ['dash', MARKING, 0.16, [19, 38]],
+    ['edge', MARKING, 0.16, null],
+    ['centre', CENTRE_LINE, 0.3, null],
+  ] as const) {
+    map.addLayer(
+      {
+        id: `drive-real-${name}`,
+        type: 'line',
+        source: 'drive-roads',
+        minzoom: 15,
+        filter: kind(name),
+        layout: { 'line-join': 'round' },
+        paint: {
+          'line-color': color,
+          'line-width': metres(width),
+          'line-offset': metresOf('offset'),
+          ...(dash ? { 'line-dasharray': [...dash] } : {}),
+        },
+      },
+      before,
+    );
+  }
+}
 
 export function applyDriveStyle(map: maplibregl.Map): void {
   const style = map.getStyle();
