@@ -8,6 +8,7 @@ import {
   type Track,
 } from '../lib/replay';
 import { matchRoads, type Road, type RoadProfile } from '../lib/roads';
+import { heightsFor } from './elevation';
 import { buildCorridor, findTurns, type Corridor, type Turn } from './lanes';
 
 export interface DriveStop {
@@ -87,7 +88,7 @@ export function buildDriveRoad(
   const profile = roads && roads.length > 0 ? matchRoads(path, roads) : null;
   return {
     profile,
-    corridor: buildCorridor(path, profile),
+    corridor: buildCorridor(path, profile, roads ? heightsFor(roads) : null),
     turns: roads ? findTurns(path, profile) : [],
   };
 }

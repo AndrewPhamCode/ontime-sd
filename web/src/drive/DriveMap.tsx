@@ -11,9 +11,12 @@ import {
   metres,
   paletteFor,
 } from './driveStyle';
+import { aimAt } from './camera';
+import { heightsFor } from './elevation';
 import { busOffset, lanePoint, signalsAlong, toLocal, toLonLat } from './lanes';
 import type { CarPose } from './cars';
 import { nextStopIndex, type DriveModel, type DriveRoad } from './model';
+import { exitSigns } from './signs';
 import { BUS_LENGTH_M, Traffic, type BusState } from './traffic';
 import type { DriveScene, ScenePoint, TurnSign } from './scene';
 
@@ -232,7 +235,7 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
         import('./scene')
           .then(({ createDriveScene }) => {
             if (map.current !== instance) return;
-            const created = createDriveScene(day);
+            const created = createDriveScene(day, palette);
             instance.addLayer(created.layer as unknown as maplibregl.CustomLayerInterface);
             scene.current = created;
             setHas3d(true);
@@ -273,7 +276,7 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
     r: DriveRoad,
     m: DriveModel,
     distance: number,
-    place: (d: number, left: number) => ScenePoint,
+    place: (d: number, left: number, oncoming: boolean) => ScenePoint,
   ): CarPose[] => {
     const left = (d: number) => busOffset(r.corridor, r.turns, m.stops, d);
     const v = distanceAt(m.track, t + 500) - distanceAt(m.track, t - 500);
@@ -296,10 +299,12 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
       sim.t = t;
     }
     return sim.traffic.cars.map((car) => {
-      const p = place(car.s, car.left);
+      const p = place(car.s, car.left, car.dir === -1);
       return {
         x: p.x,
         y: p.y,
+        z: p.z,
+        slope: p.slope * car.dir,
         heading: car.dir === 1 ? p.heading : p.heading + 180,
         model: car.model,
         paint: car.paint,
@@ -337,9 +342,9 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
       (zoom - camZoom.current) * (fresh ? 1 : 1 - Math.exp(-dtMs / ZOOM_TAU_MS));
 
     if (scene.current) {
-      const relativeTo = (d: number, left: number): ScenePoint => {
-        const p = lanePoint(corridor, d, left);
-        return { x: p.x - here.x, y: p.y - here.y, heading: p.heading };
+      const relativeTo = (d: number, left: number, oncoming = false): ScenePoint => {
+        const p = lanePoint(corridor, d, left, oncoming);
+        return { ...p, x: p.x - here.x, y: p.y - here.y };
       };
       const relative = (d: number) => relativeTo(d, busOffset(corridor, turns, m.stops, d));
       const ribbon: ScenePoint[] = [];
@@ -370,6 +375,9 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
         lat,
         x: here.x,
         y: here.y,
+        z: here.z,
+        slope: here.slope,
+        jumped: fresh,
         heading: here.heading,
         trolley,
         ribbon,
@@ -384,12 +392,15 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
       });
     }
 
-    instance.jumpTo({
-      center: [lon, lat],
-      bearing: camBearing.current,
-      pitch: PITCH,
-      zoom: camZoom.current,
-    });
+    const view = { bearing: camBearing.current, pitch: PITCH, zoom: camZoom.current };
+    const aim = aimAt(
+      corridor.frame,
+      // Without the 3D scene nothing is raised, so neither is the camera.
+      { x: here.x, y: here.y, z: scene.current ? here.z : 0 },
+      view,
+      instance.getContainer().clientHeight,
+    );
+    instance.jumpTo({ ...view, zoom: aim.zoom, center: [aim.center[0], aim.center[1]] });
 
     const next = nextStopIndex(m.stops, t);
     const nextSeq = next >= 0 ? m.stops[next]!.seq : -1;
@@ -410,6 +421,13 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
     if (lastArgs.current) updateRef.current(lastArgs.current[0], 0);
   }, [traffic]);
 
+  useEffect(() => {
+    if (!has3d || !scene.current || !road || !roads) return;
+    scene.current.setRoads(roads, heightsFor(roads), road.corridor.frame);
+    scene.current.setSigns(exitSigns(road.corridor, road.profile, roads));
+    if (lastArgs.current) updateRef.current(lastArgs.current[0], 1e6);
+  }, [has3d, road, roads]);
+
   // Stand the trees, signals and stop signs up once the scene, the trip and the file
   // have all arrived, in whichever order.
   useEffect(() => {
@@ -429,7 +447,7 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
       signals: signalsAlong(corridor, points('signal')),
       stops: model.stops.map((s) => {
         const [x, y] = toLocal(corridor.frame, [s.lon, s.lat]);
-        return { x, y, heading: lanePoint(corridor, s.distance).heading };
+        return { ...lanePoint(corridor, s.distance), x, y };
       }),
     });
     // The flat dots these replace.
@@ -455,15 +473,20 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
     });
 
     const corridor = road?.corridor;
-    const line: [number, number][] = [];
+    // Broken where the road is off the ground: a flat line would cross the road beneath.
+    const lines: [number, number][][] = [[]];
     if (corridor && model)
       for (let d = 0; d < corridor.length; d += 5) {
         const p = lanePoint(corridor, d, busOffset(corridor, road.turns, model.stops, d));
-        line.push(toLonLat(corridor.frame, p.x, p.y));
+        if (!has3d || p.z < 0.3) lines.at(-1)!.push(toLonLat(corridor.frame, p.x, p.y));
+        else if (lines.at(-1)!.length > 0) lines.push([]);
       }
     (instance.getSource('route') as maplibregl.GeoJSONSource | undefined)?.setData({
       type: 'Feature',
-      geometry: { type: 'LineString', coordinates: line },
+      geometry: {
+        type: 'MultiLineString',
+        coordinates: lines.filter((part) => part.length > 1),
+      },
       properties: {},
     });
 
@@ -471,11 +494,12 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
     shownNext.current = -2;
     const [t, dt] = lastArgs.current ?? [now(), 1e6];
     updateRef.current(t, dt);
-  }, [model, road, ready]);
+  }, [model, road, ready, has3d]);
 
   useEffect(() => {
-    if (map.current && ready && roads) addRoads(map.current, roads, 'route-line', palette);
-  }, [roads, ready]);
+    if (map.current && ready && roads)
+      addRoads(map.current, roads, 'route-line', palette, has3d);
+  }, [roads, ready, has3d]);
 
   return (
     <div ref={container} className="drive-map" style={{ position: 'absolute', inset: 0 }} />

@@ -32,6 +32,8 @@ from ontime_sd.street_furniture import (
 DEFAULT_OUT = Path("web/public/data/roads.json")
 # Overpass gives an anonymous client two slots. More only earns 429s.
 OVERPASS_SLOTS = 2
+# One failed route throws the whole file away, so wait out a busy server.
+ATTEMPTS = 9
 
 DRIVABLE = (
     "motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|"
@@ -57,6 +59,11 @@ def parse_count(value: str | None) -> int | None:
     return int(value) if value and value.isdigit() and 0 < int(value) <= 12 else None
 
 
+def parse_level(value: str | None) -> int:
+    """OSM's `layer`: which road passes over which. An order, not a height."""
+    return int(value) if value and re.fullmatch(r"-?\d", value) else 0
+
+
 def build_query(polyline: list[LonLat]) -> str:
     around = f"around:{BUFFER_M}," + ",".join(f"{lat:.5f},{lon:.5f}" for lon, lat in polyline)
     return f'[out:json][timeout:120];way({around})[highway~"^({DRIVABLE})$"];out geom;'
@@ -80,6 +87,7 @@ def road_from_way(way: dict[str, Any]) -> dict[str, Any] | None:
         or tags.get("junction") == "roundabout"
     )
     both = parse_mph(tags.get("maxspeed"))
+    bridge = tags.get("bridge") not in (None, "no")
     record: dict[str, Any] = {
         "id": way["id"],
         "class": tags["highway"],
@@ -89,6 +97,12 @@ def road_from_way(way: dict[str, Any]) -> dict[str, Any] | None:
         "lanes": parse_count(tags.get("lanes")),
         "lanesForward": parse_count(tags.get("lanes:forward")),
         "lanesBack": parse_count(tags.get("lanes:backward")),
+        # A bridge with no level is still over something, so it is at least level 1.
+        "level": max(1, parse_level(tags.get("layer"))) if bridge else None,
+        "name": tags.get("name"),
+        "ref": tags.get("ref"),
+        "destination": tags.get("destination") or tags.get("destination:street"),
+        "destinationRef": tags.get("destination:ref"),
         "line": geometry,
     }
     return {k: v for k, v in record.items() if v is not None}
@@ -108,7 +122,7 @@ def main() -> None:
         httpx.Client(timeout=180, headers={"User-Agent": "ontime-sd-roads/1.0"}) as client,
         ThreadPoolExecutor(OVERPASS_SLOTS) as pool,
     ):
-        jobs = [pool.submit(_post, client, build_query(thin(s, THIN_M))) for s in shapes]
+        jobs = [pool.submit(_post, client, build_query(thin(s, THIN_M)), ATTEMPTS) for s in shapes]
         for i, job in enumerate(jobs, 1):
             try:
                 ways = job.result()["elements"]

@@ -3313,10 +3313,54 @@ car's cameras, and we have no footage. Shadow maps: vehicles get a soft contact 
 which is most of the effect for almost none of the cost.
 
 **Limits.** Tree cover is only what OSM mappers have added, so some streets look bare.
-Buildings are plain blocks. Overpasses are drawn flat, at ground level.
+Buildings are plain blocks. Overpasses were drawn flat until ADR-0074.
 
 **Measured.** 165 frames a second on the development laptop at 1400 by 850, at both 5x
 and 30x playback. Not measured on a phone.
 
 **In an interview.** "I asked how close to Tesla's view I could get honestly. Positions I
 have are real, things I do not have are either labelled as simulated or left blank."
+
+---
+
+## ADR-0074: Drive roads have height, worked out from which road crosses which
+
+**Status:** Accepted
+
+**Decision.** Bridges stand up, the roads that lead to them climb, and freeways get
+barriers, shoulders and pale lanes. The bus, cars and path follow the road's height. The
+HUD names the road and says whether it is a freeway, a ramp or a street, and green exit
+signs carry the wording OpenStreetMap has for the real ones.
+
+**Why.** Flat roads all looked alike: a ramp, a freeway and a street were the same grey
+strip, and a crossing looked like a junction.
+
+**How height is found.** OSM gives a bridge a `layer`, which is an order and not a
+height. Each level is given one clearance (6.6 m, 13 m, 19 m). Then a shortest-path search
+walks the road network outward from every bridge, and a road's height falls smoothly from
+the bridge's to zero over 17 m of road per metre climbed. A ramp climbs because it shares
+a point with the bridge. The street underneath shares none, so it stays down. That is why
+a search over the network was used instead of "raise everything near a bridge", which
+would lift the road below as well.
+
+**Real, and not.** Which road crosses which, names, numbers and sign wording are mapped.
+Heights, slopes, pillars and the exact spot of a sign are not. The ground is flat, so a
+freeway that really stays level while a street dips under it is drawn as a hump.
+
+**Rejected.** Real terrain (AWS elevation tiles): every road, building and tree would have
+to sit on it, and it still would not say how high a bridge deck is. A steeper default
+slope: shorter ramps, but buses visibly pitched. Raising every road as a mesh: flat ones
+stay in the map's line layers, which are sharper and free.
+
+**What broke.** Where roads are stacked, the route line can hop between them from one step
+to the next, and the bus jumped up to 6.5 m. Heights along a trip are now limited to a 12%
+slope, so at those few places the bus is briefly a little above or below the road.
+MapLibre 4 can only aim its camera at the ground, so on a bridge it is aimed further along
+the same line of sight, which puts the camera higher by exactly the road's height.
+
+**What breaks at scale.** Meshes are built per 400 m square near the bus and dropped
+behind it, so trip length does not matter. The road file is loaded whole (0.67 MB
+gzipped for 13,672 roads); a whole city would need it split into tiles.
+
+**In an interview.** "The map knows what crosses what but not how high. I turned that order
+into heights with a graph search from the bridges."
