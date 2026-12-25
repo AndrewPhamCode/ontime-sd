@@ -295,6 +295,14 @@ delete from pe_in p where not exists (
   where pe.source = 'mts' and pe.start_date = p.start_date and pe.trip_id = p.trip_id
     and pe.stop_sequence = p.stop_sequence and pe.horizon_minutes = p.horizon_minutes);
 
+SQL
+    # One insert per day, still inside the one transaction, so the load stays all or
+    # nothing. A single insert of the whole week (11.4M rows for Dec 7 to 13) ran
+    # past the collector's 30 minute statement_timeout on 2026-12-25 and was
+    # cancelled; a day is about a seventh of that. The timeout is a guard for the
+    # collector and is kept as it is.
+    for day in $(seq 0 6); do
+      cat <<SQL
 insert into prediction_errors
   (start_date, trip_id, stop_sequence, horizon_minutes, source, feed_version, stop_id,
    route_id, arrived_at, predicted_arrival, predicted_at, error_seconds, abs_error_seconds,
@@ -303,11 +311,22 @@ select start_date, trip_id, stop_sequence, horizon_minutes, source, feed_version
        route_id, arrived_at, predicted_arrival, predicted_at, error_seconds, abs_error_seconds,
        ping_gap_seconds, service_minute, is_weekend, has_all_horizons
 from pe_in
+where start_date = '$TEST_FROM'::date + $day
 on conflict (start_date, trip_id, stop_sequence, horizon_minutes, source) do update set
   predicted_arrival = excluded.predicted_arrival, predicted_at = excluded.predicted_at,
   error_seconds = excluded.error_seconds, abs_error_seconds = excluded.abs_error_seconds,
   computed_at = now();
-
+SQL
+    done
+    # A row outside the week would be silently skipped by the per-day inserts.
+    cat <<SQL
+do \$\$ begin
+  if exists (select 1 from pe_in where start_date not between '$TEST_FROM' and '$TEST_TO') then
+    raise exception 'staged rows outside $TEST_FROM..$TEST_TO';
+  end if;
+end \$\$;
+SQL
+    cat <<'SQL'
 -- Last, so a failure above leaves no model_runs row and the week is picked again.
 insert into model_runs (source, train_from, train_to, test_from, test_to, train_rows,
                         test_rows, features, params, mae_by_horizon, notes)
