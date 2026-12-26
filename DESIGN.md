@@ -3441,7 +3441,7 @@ wrote down which ones."
 
 ## ADR-0069: Predict from the newest GPS ping instead of the last confirmed stop
 
-**Status.** Provisional: passed the first test (2026-12-24); a second test decides.
+**Status.** Accepted (2026-12-25): passed the second test, the rule fixed before training.
 
 **Problem.** The Phase 5 model predicts from an anchor, the last stop the trip was
 confirmed to have reached. On 2026-11-25, sampled across about 12,000 scored rows,
@@ -3556,3 +3556,29 @@ stop handling. Speed, which excludes dwell, ranks 7th (0.32M).
   recorded here.
 - Reported either way: MAE and p90 per horizon and per week, the share of one minute
   rows pinned to the cutoff, and feature importance.
+
+**Second test result (2026-12-25): passed.** MAE in seconds over both weeks, the same
+rows for every column (`scripts/gps_vs_site.sql`):
+
+| Horizon | MTS clamped | Site | `lgbm_exp_lag` | `lgbm_gps_exp` | GPS vs site | GPS vs anchor | n |
+|---|---|---|---|---|---|---|---|
+| 1 min | 49.8 | 62.0 | 38.9 | 30.0 | -31.9 | -8.9 | 944,858 |
+| 5 min | 78.1 | 72.2 | 64.7 | 54.7 | -17.4 | -10.0 | 928,610 |
+| 10 min | 97.5 | 82.3 | 83.7 | 74.6 | -7.6 | -9.1 | 898,314 |
+| 20 min | 127.5 | 116.9 | 110.5 | 102.9 | -13.9 | -7.5 | 782,550 |
+
+- Beats the site at all four horizons in each week separately too (week of Nov 9:
+  -31.1/-16.5/-6.9/-14.1; week of Nov 16: -33.2/-18.8/-8.8/-13.7). Beats the anchor
+  model at all four. Both conditions of the rule hold.
+- p90 (site / anchor / GPS): 122/64/60, 145/138/115, 170/177/156, 251/235/215.
+- One minute rows pinned to the cutoff: 15.0% anchor, 3.2% GPS.
+- Importance (gain share, both weeks alike): `segment_sum_seconds` 78%,
+  `scheduled_remaining_seconds` 12%, `delay_seconds` 4%, `route_index` 2%.
+- Both trainings stopped at the 2000 round cap (`LGBM_MAX_ROUNDS`), so validation
+  loss was still falling. Left as is: raising it is tuning, and it would be done on a
+  validation split, never on these weeks.
+- The anchor model's numbers match ADR-0078's re-score to 0.2 s, a check that the
+  restored database and the laptop database agree.
+
+**Next.** Serve `lgbm_gps` live: the plan for the window model, adapted to this
+model's per-ping inputs, goes to Andrew for approval before any code.
