@@ -227,9 +227,13 @@ def dedupe(features: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return unique
 
 
-def _post(client: httpx.Client, query: str) -> dict[str, Any]:
-    for attempt in range(4):
-        response = client.post(OVERPASS_URL, data={"data": query})
+def _post(client: httpx.Client, query: str, attempts: int = 4) -> dict[str, Any]:
+    for attempt in range(attempts):
+        try:
+            response = client.post(OVERPASS_URL, data={"data": query})
+        except httpx.TransportError:
+            time.sleep(10 * (attempt + 1))
+            continue
         if response.status_code in (429, 500, 502, 503, 504):
             time.sleep(10 * (attempt + 1))
             continue

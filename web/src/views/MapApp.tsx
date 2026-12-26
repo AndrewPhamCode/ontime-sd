@@ -263,6 +263,10 @@ export function MapApp({
       </Panel>
 
       <div className="map-controls">
+        <button className="drive-cta" onClick={onShowDrive}>
+          {Icons.steering}
+          Drive a trip
+        </button>
         <MapMenu items={menu} modified={modified} />
         <div className="glass-group">
           <GlassButton

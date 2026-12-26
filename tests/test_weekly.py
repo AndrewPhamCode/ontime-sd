@@ -66,3 +66,22 @@ def test_training_args_carry_the_validated_constants():
         str(BUDGET_ROWS),
     ]
     assert HALF_LIFE_DAYS == 28.0 and BUDGET_ROWS == 10_000_000  # ADR-0061, not for tuning
+
+
+def test_weeks_start_on_monday_even_when_the_first_run_did_not():
+    """The collector's first model run tested Thursday Oct 1. Stepping 7 days from it
+    made every window Thursday to Wednesday (the first dry run picked Dec 10 to 16).
+    Monday weeks already scored must also be recognised as done."""
+    first_run = date(2026, 10, 1)  # a Thursday
+    monday_runs = {date(2026, 10, 12) + timedelta(days=7 * i) for i in range(8)}  # to Nov 30
+    scored = days(date(2026, 9, 28), date(2026, 12, 22))
+
+    out = pick_weeks(date(2026, 12, 24), scored, {first_run, *monday_runs})
+
+    assert all(w.test_from.weekday() == 0 for w in out)
+    assert [w.test_from for w in out] == [date(2026, 10, 5), date(2026, 12, 7), date(2026, 12, 14)]
+
+
+def test_a_monday_first_run_is_unchanged():
+    out = pick_weeks(date(2026, 12, 16), days(date(2026, 11, 23), date(2026, 12, 13)), {MON})
+    assert [w.test_from for w in out] == [MON + timedelta(days=7)]

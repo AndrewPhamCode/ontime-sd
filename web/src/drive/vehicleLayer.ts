@@ -1,15 +1,9 @@
-/** A real 3D bus and trolley, drawn by Three.js inside a MapLibre custom layer.
+/** The bus and trolley models, shared by Drive and the main map.
  *
- *  The layer shares MapLibre's WebGL context and projection matrix, so the mesh
- *  sits correctly under the map's pitch, bearing and extruded buildings. The
- *  models are built from boxes and cylinders in metres (x right, y forward, z up),
- *  so there is no asset to host and the proportions are those of a real vehicle.
- *  The caller loads this module with `import()`, which keeps Three.js out of the
- *  main map's bundle. */
+ *  Built from boxes and cylinders in metres (x right, y forward, z up), so there is
+ *  no asset to host and the proportions are those of a real vehicle. Both callers
+ *  load this with `import()`, which keeps Three.js out of the main bundle. */
 import * as THREE from 'three';
-import { placement, type Placement } from './placement';
-
-export const VEHICLE_LAYER_ID = 'vehicle-3d';
 
 export const BUS_LENGTH = 12.2;
 const BUS_WIDTH = 2.55;
@@ -17,9 +11,6 @@ const BODY_HEIGHT = 3.0;
 const TROLLEY_SECTION = 13.5;
 /** Two cars and the joint between them. */
 export const TROLLEY_LENGTH = TROLLEY_SECTION * 2 + 1.0;
-// At the chase camera's zoom a true-size bus is only ~30 px long. Drawn this much
-// larger than life so it reads on screen; it is a camera choice, not a data one.
-const VISUAL_SCALE = 2.4;
 
 const WHITE = 0xf4f6f9;
 const BLUE = 0x0b4ea2;
@@ -167,94 +158,4 @@ export function buildTrolley(): THREE.Group {
   for (const cy of centres)
     for (const dy of [3.6, -3.6]) for (const x of [-1.2, 1.2]) wheel(g, x, cy + dy, tyre);
   return g;
-}
-
-interface MapLike {
-  getCanvas: () => HTMLCanvasElement;
-  triggerRepaint: () => void;
-}
-
-export interface VehicleLayer {
-  layer: {
-    id: string;
-    type: 'custom';
-    renderingMode: '3d';
-    onAdd: (map: MapLike, gl: WebGLRenderingContext | WebGL2RenderingContext) => void;
-    render: (
-      gl: WebGLRenderingContext | WebGL2RenderingContext,
-      matrix: ArrayLike<number>,
-    ) => void;
-    onRemove: () => void;
-  };
-  setPose: (lon: number, lat: number, headingDeg: number, trolley: boolean) => void;
-}
-
-export function createVehicleLayer(): VehicleLayer {
-  const scene = new THREE.Scene();
-  const camera = new THREE.Camera();
-  let renderer: THREE.WebGLRenderer | null = null;
-  let mapRef: MapLike | null = null;
-
-  scene.add(new THREE.AmbientLight(0xffffff, 1.6));
-  const sun = new THREE.DirectionalLight(0xffffff, 1.4);
-  sun.position.set(-0.4, -0.6, 1).normalize();
-  scene.add(sun);
-
-  const bus = buildBus();
-  const trolley = buildTrolley();
-  trolley.visible = false;
-  const root = new THREE.Group();
-  root.add(bus, trolley);
-  root.visible = false;
-  scene.add(root);
-
-  const world = new THREE.Matrix4();
-  const rotation = new THREE.Matrix4();
-  const scaling = new THREE.Matrix4();
-  const translation = new THREE.Matrix4();
-  let pose: Placement | null = null;
-
-  return {
-    layer: {
-      id: VEHICLE_LAYER_ID,
-      type: 'custom',
-      renderingMode: '3d',
-      onAdd(map, gl) {
-        mapRef = map;
-        renderer = new THREE.WebGLRenderer({
-          canvas: map.getCanvas(),
-          context: gl,
-          antialias: true,
-        });
-        // MapLibre owns the framebuffer and clears it; Three must not.
-        renderer.autoClear = false;
-      },
-      render(_gl, matrix) {
-        if (!renderer || !pose) return;
-        // Model matrix: translate to the vehicle, scale metres into Mercator
-        // units (y negated because Mercator y points south), then turn to the
-        // heading. Heading is clockwise from north, so the rotation is -heading.
-        translation.makeTranslation(pose.x, pose.y, 0);
-        const k = pose.scale * VISUAL_SCALE;
-        scaling.makeScale(k, -k, k);
-        rotation.makeRotationZ(-pose.heading);
-        world.multiplyMatrices(translation, scaling).multiply(rotation);
-        camera.projectionMatrix.fromArray(matrix as number[]).multiply(world);
-        renderer.resetState();
-        renderer.render(scene, camera);
-      },
-      onRemove() {
-        renderer?.dispose();
-        renderer = null;
-        mapRef = null;
-      },
-    },
-    setPose(lon, lat, headingDeg, isTrolley) {
-      pose = placement(lon, lat, headingDeg);
-      bus.visible = !isTrolley;
-      trolley.visible = isTrolley;
-      root.visible = true;
-      mapRef?.triggerRepaint();
-    },
-  };
 }

@@ -95,7 +95,11 @@ def pick_weeks(
     """
     if not scored_mondays:
         return []
-    earliest = min(scored_mondays)
+    # Snapped to its Monday. The earliest run on the collector is the original
+    # hand-picked test, which started on Thursday 2026-10-01; stepping 7 days from
+    # that date made every window Thursday to Wednesday, out of line with every
+    # Monday week already scored and with ADR-0060. Found by the first dry run.
+    earliest = week_start(min(scored_mondays))
     out: list[Window] = []
     monday = earliest + timedelta(days=7)
     while True:

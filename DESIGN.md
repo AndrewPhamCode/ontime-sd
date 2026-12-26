@@ -2441,7 +2441,8 @@ and shipping a model stay on the laptop.
 
 ## ADR-0055: Drive replays real recorded trips, and only ones worth showing
 
-**Status:** Accepted
+**Status:** Accepted. Amended by ADR-0072: the bus is still a replay, but simulated cars
+can now be drawn around it.
 
 Drive mode is a chase-camera replay of one finished bus trip, with the HUD showing
 what MTS said, what our model said, and when the bus actually arrived. It exists to
@@ -2486,7 +2487,7 @@ tested, so I changed the selection to deal across days."
 
 ## ADR-0056: The bus is a real 3D model in a MapLibre custom layer, built in code
 
-**Status:** Accepted
+**Status:** Accepted The code-built bus is replaced in Drive by ADR-0076; the main map still uses it.
 
 Drive started with the vehicle drawn as a flat top-down sprite on the map. It looked
 like an icon sliding along a line, not a vehicle on a road, which is the whole
@@ -3173,6 +3174,270 @@ then needs a model trained by the new code before it can switch.
 statistics its features were computed from, and loading it with different ones fails
 silently, so the file refuses to load instead."
 
+
+## ADR-0070: Drive shows the posted speed limit, and nothing where it is unknown
+
+**Status:** Accepted
+
+**Decision.** `ontime-road-attributes` asks Overpass once for the roads along every
+replayable route and writes `web/public/data/roads.json` (speed limit, lane counts,
+one-way flag, centreline; about 2.9 MB, 0.6 MB gzipped). In the browser, `roads.ts`
+walks the route shape in 10 m steps and finds the road under each step. The HUD draws
+a US speed limit sign beside the bus's speed.
+
+**Coverage is partial, and the sign says so by not being there.** Measured on the 13
+bus route and direction pairs Drive offered on 2026-12-23, a road was found under at
+least 99% of each route, but the share with a posted limit ran from 18% (815) to 95%
+(944). Where OSM has no `maxspeed`, no sign is drawn. It is not filled from the next
+road along, nor from California's default limits, because both are guesses that would
+look like a sign. A bare number ("50") is dropped too: OSM reads it as km/h.
+
+**Matching.** A road must point within 35 degrees of the bus's heading, which rules
+out cross streets and, for one-way roads, the opposite carriageway. Changing road
+costs an extra 5 m, and ramps and service roads cost 6 m, or the match would flip
+between a freeway and the ramp beside it.
+
+**No speeding warning.** The speed shown is distance over a 60 second window between
+GPS pings. That is good enough to display and not good enough to accuse a driver.
+
+**Rejected.** SanGIS `ROADS_ALL` has a speed field with full coverage, but its own
+metadata says it is an average driving speed by road class, not the posted limit. A
+per-shape profile computed in Python: it would go stale whenever MTS changes a shape,
+while matching in the browser works on whatever shape the API returns (30 to 80 ms).
+
+**Limits.** School zone and other conditional limits are ignored. A route added after
+the file was built shows no sign until the loader is rerun. Trolleys get no sign: they
+do not run on the road.
+
+**In an interview.** "The city's own dataset had a speed column with 100% coverage and
+I did not use it, because it was not the posted limit. I took the source with gaps and
+left the gaps visible."
+
+
+## ADR-0071: Drive puts a true-size bus in a real lane, and shows its path
+
+**Status:** Accepted. Replaces the 2.4x vehicle scale in ADR-0056.
+
+**Decision.** `lanes.ts` turns the matched road (ADR-0070) into one line, the centre of
+the rightmost lane, with the number of lanes to its left. The bus, its path ribbon and
+the lane lines are all placed from it. The bus is drawn at true size and the camera
+comes closer instead (zoom 20.3 at rest, 19.2 at 65 mph). A bright ribbon covers the
+150 m ahead, and chevrons stand at a corner the bus is about to take.
+
+**Why.** The GTFS shape is one line near the middle of the street, so a bus drawn on it
+straddles the centre line. That did not show while the road was a plain grey band. It
+shows as soon as there are lanes. An oversized bus would cover two of them.
+
+**What is real and what is staging.** Distance along the route, time and speed still
+come from the pings, untouched. The sideways position does not: pings are not precise
+enough to say which lane a bus was in, so it is assumed to be in the right lane, moving
+over only before a left turn and after its last stop.
+
+**Precision.** The Three.js scene is in metres with the bus at the origin. Mercator
+coordinates in a 32-bit float would round vertices to a grid of a metre or more.
+
+**Rejected.** Updating the ribbon as a map source: it re-tiles in a worker, so it lags
+the bus by a frame or more. Lane positions from OSM `turn:lanes`: too rarely tagged.
+
+**Limits.** Where OSM has no lane count (14% of the distance on an 8 route sample) the
+count is assumed from the road class. Lane lines are generated, not surveyed.
+
+**In an interview.** "The data says how far along the route the bus is, not which lane
+it is in. I kept those separate in the code, so the display can be polished without
+touching anything the accuracy numbers depend on."
+
+
+## ADR-0072: Simulated cars around a real bus, labelled as simulated
+
+**Status:** Accepted. Amends "nothing is simulated" in ADR-0055. The code-built cars are replaced by ADR-0076.
+
+**Decision.** Drive draws simulated cars around the replayed bus, on by default, with a
+label on screen for as long as they are: "Simulated traffic. The bus is a real recorded
+trip. The cars are not." The same control turns them off. The bus still plays back its
+pings exactly. The cars react to it, and it never reacts to them, so no arrival time or
+error on screen can be affected.
+
+**Why.** We have no data on other vehicles, and an empty city looks broken. The risk is a
+viewer taking the cars for data, so the label is not optional or tucked in a menu.
+
+**The model.** Each car is a distance along the route plus a lane number. Following
+distance is the Intelligent Driver Model, one acceleration formula from own speed, gap
+and closing speed. A car changes lane when held up, or when its lane ends, if the gap is
+safe. Because lanes are one-dimensional, nobody steers and no collision geometry is
+needed. The end of a lane is treated as a stopped car: the first version let cars reach
+it and dropped them there, which made 2 to 8 cars a minute vanish within 100 m of the
+bus. After the change it was zero on 11 of 12 real trips and 0.6 a minute on the other.
+
+**When the bus drives at a car.** The pings win. A car in the way changes lane if it can
+and is otherwise carried along in front of the bus.
+
+**Repeatable.** The generator is seeded by the trip and the place, so the same seek shows
+the same cars, and the tests are deterministic.
+
+**Rejected.** Real nearby MTS buses only: honest, but usually none are in view. SUMO or a
+similar engine: a server process for scenery. Cross traffic at junctions: the cars would
+need signal states we do not have, and the real bus would appear to run red lights.
+
+**Cost.** About 30 cars and 0.01 ms per step. Drawing is two instanced calls per car
+model however many cars there are.
+
+**In an interview.** "The bus is evidence and the cars are scenery, and the screen says
+which is which. The dependency only goes one way, so the simulation cannot touch a
+number."
+
+
+## ADR-0073: Drive has a daylight look, with trees, signals and stops standing up
+
+**Status:** Accepted
+
+**Decision.** Drive follows the app's theme: daylight for light, the instrument cluster
+look (ADR-0057) for dark. Trees, traffic signals and bus stop signs are 3D instances in
+the Three.js scene. One `Palette` object holds every colour for a look.
+
+**What is real.** Tree, signal and stop positions come from OpenStreetMap and the MTS
+schedule; the shapes are generic. OSM puts a signal at the middle of the junction, so
+the pole is moved to the bus's right kerb, one per junction. **The lamps are drawn
+unlit**, because nothing we collect says what colour a signal was.
+
+**The light is a theme, not the time of day.** Many replays run after sunset and will
+still show in daylight in the light theme. The HUD clock is the true time.
+
+**A MapLibre limit.** Its sky is placed without allowing for the camera padding that
+puts the bus in the lower third, and came out as a strip along the top. The sky is a CSS
+gradient behind the transparent canvas instead.
+
+**Rejected.** Google Photorealistic 3D Tiles: 1,000 free sessions a month and then
+$6 per 1,000 on a public page, and our lanes and cars would sit on top of parked cars
+baked into the imagery. Generated video, as in Tesla's Reality View: it is made from the
+car's cameras, and we have no footage. Shadow maps: vehicles get a soft contact patch,
+which is most of the effect for almost none of the cost.
+
+**Limits.** Tree cover is only what OSM mappers have added, so some streets look bare.
+Buildings were plain blocks until ADR-0075, and overpasses flat until ADR-0074.
+
+**Measured.** 165 frames a second on the development laptop at 1400 by 850, at both 5x
+and 30x playback. Not measured on a phone.
+
+**In an interview.** "I asked how close to Tesla's view I could get honestly. Positions I
+have are real, things I do not have are either labelled as simulated or left blank."
+
+---
+
+## ADR-0074: Drive roads have height, worked out from which road crosses which
+
+**Status:** Accepted
+
+**Decision.** Bridges stand up, the roads that lead to them climb, and freeways get
+barriers, shoulders and pale lanes. The bus, cars and path follow the road's height. The
+HUD names the road and says whether it is a freeway, a ramp or a street, and green exit
+signs carry the wording OpenStreetMap has for the real ones.
+
+**Why.** Flat roads all looked alike: a ramp, a freeway and a street were the same grey
+strip, and a crossing looked like a junction.
+
+**How height is found.** OSM gives a bridge a `layer`, which is an order and not a
+height. Each level is given one clearance (6.6 m, 13 m, 19 m). Then a shortest-path search
+walks the road network outward from every bridge, and a road's height falls smoothly from
+the bridge's to zero over 17 m of road per metre climbed. A ramp climbs because it shares
+a point with the bridge. The street underneath shares none, so it stays down. That is why
+a search over the network was used instead of "raise everything near a bridge", which
+would lift the road below as well.
+
+**Real, and not.** Which road crosses which, names, numbers and sign wording are mapped.
+Heights, slopes, pillars and the exact spot of a sign are not. The ground is flat, so a
+freeway that really stays level while a street dips under it is drawn as a hump.
+
+**Rejected.** Real terrain (AWS elevation tiles): every road, building and tree would have
+to sit on it, and it still would not say how high a bridge deck is. A steeper default
+slope: shorter ramps, but buses visibly pitched. Raising every road as a mesh: flat ones
+stay in the map's line layers, which are sharper and free.
+
+**What broke.** Where roads are stacked, the route line can hop between them from one step
+to the next, and the bus jumped up to 6.5 m. Heights along a trip are now limited to a 12%
+slope, so at those few places the bus is briefly a little above or below the road.
+MapLibre 4 can only aim its camera at the ground, so on a bridge it is aimed further along
+the same line of sight, which puts the camera higher by exactly the road's height.
+
+**What breaks at scale.** Meshes are built per 400 m square near the bus and dropped
+behind it, so trip length does not matter. The road file is loaded whole (0.67 MB
+gzipped for 13,672 roads); a whole city would need it split into tiles.
+
+**In an interview.** "The map knows what crosses what but not how high. I turned that order
+into heights with a graph search from the bridges."
+
+---
+
+## ADR-0075: Drive buildings keep their real footprint and get generated fronts
+
+**Status:** Accepted
+
+**Decision.** Drive reads building footprints and heights from the same OpenFreeMap tiles
+as the map and builds them in Three.js. Size and height pick a style: a hipped tile roof
+for a house, a shop front and parapet for a mid-size block, a glass grid for a tower. At
+night some windows are lit.
+
+**Real, and not.** Footprints and heights are the map's. Windows, colours, roofs and which
+lights are on are invented, seeded by position so a building looks the same every time.
+
+**Windows are drawn by a shader, not built.** Each wall stores only how far along and how
+high a point is, and the shader works out from that whether it is glass. A 40 storey tower
+costs the same few triangles as a shed. Far away, where a window is smaller than a pixel,
+the pattern fades to its average so it does not shimmer.
+
+**Rejected.** MapLibre's own extrusions: one flat colour per building, which is what looked
+flat. Google Photorealistic 3D Tiles: see ADR-0073. A free official 3D model of San Diego:
+we searched and found only paid ones. OSM's roof and colour tags: too rare here to matter
+(26 roof shapes on 1,331 downtown buildings, 1 colour on 3,634 along University Avenue).
+
+**Cost.** `pbf` and `@mapbox/vector-tile` became direct dependencies. MapLibre already
+shipped both. The tile is asked for a second time, but the browser has it cached.
+
+**What breaks at scale.** Buildings are made per 300 m square, at most one per frame, and
+dropped 1.5 km behind the bus. Past 1.1 km there are none, so the skyline is cut off there.
+Denser cities would need the work moved to a web worker.
+
+**Measured.** 165 frames a second downtown and in dense housing on the development laptop,
+longest frame 10 ms. Not measured on a phone.
+
+**In an interview.** "The shape is data and the front is decoration, and I say which is
+which."
+
+---
+
+## ADR-0076: Drive uses imported models for the bus and cars
+
+**Status:** Accepted. Changes ADR-0056 and ADR-0072.
+
+**Decision.** Drive's bus and cars come from two Sketchfab models, converted once into
+`web/public/models/vehicles.glb`. The trolley stays built in code, with more detail,
+because no free model of one turned up. The main map keeps the simple code-built vehicles:
+it draws them by the dozen, a few pixels long.
+
+**Why change.** ADR-0056 refused models because of hosting and licences. That held while
+vehicles were small. Drive puts a bus in the middle of the screen, and boxes looked like
+boxes. The cost turned out to be about 0.5 MB, fetched only when Drive opens.
+
+**Licence.** Both are Creative Commons Attribution, so the authors are credited in the map's
+attribution and in `web/public/models/CREDITS.md`, with what was changed.
+
+**What was changed.** The bus is a Russian city bus. Its fleet number, plates, badges and
+door signs were painted over and the white, blue and green livery already used on our map
+added, along with roof cooling units. It is a stand-in, not a model of an MTS bus. Four of
+the pack's cars are used, three everyday ones and an occasional sports car. There are no
+pickups or vans, because the pack has none.
+
+**How it is loaded.** The conversion runs by hand (`web/scripts/`), not in the build, so the
+build needs no 3D tools. It puts every part in the scene's own metres and axes, so the app
+never scales or turns a model. A test checks the file's car lengths against the ones the
+traffic simulation uses to keep gaps. Until the file arrives the code-built bus stands in,
+and if it never does, the trip still plays without cars.
+
+**What breaks at scale.** Each car model is three instanced draws however many cars there
+are. More models cost draws and download, so a richer mix would need texture and mesh
+compression.
+
+**In an interview.** "I reversed my own decision when the facts it rested on changed, and
+wrote down which ones."
 
 ## ADR-0069: Predict from the newest GPS ping instead of the last confirmed stop
 
