@@ -33,10 +33,16 @@ import asyncpg
 import numpy as np
 
 from ontime_sd.arrivals import Ping, ShapePoint, TrackPoint, build_track
-from ontime_sd.features import Context, load_evaluation_contexts
+from ontime_sd.features import (
+    HASH_SCALE,
+    Context,
+    keep_thresholds,
+    load_evaluation_contexts,
+)
 from ontime_sd.gps_features import (
     GPS_CATEGORICAL_FEATURES,
     GPS_FEATURE_NAMES,
+    Origin,
     StopOnRoute,
     gps_features,
     latest_index_at,
@@ -225,11 +231,12 @@ def _hash(*parts: object) -> int:
     return zlib.crc32(":".join(str(p) for p in parts).encode())
 
 
-def training_rows(
-    trip: TripData, means: SegmentMeans, route_index: dict[str, int]
-) -> Iterator[tuple[datetime, np.ndarray, float]]:
-    """(origin time, features, label) for the sampled origins on one trip."""
-    route_code = float(route_index.get(trip.route_id or "", -1))
+def training_candidates(trip: TripData) -> Iterator[tuple[int, int, float]]:
+    """(track index, target stop index, label seconds) for the sampled pairs on one trip.
+
+    The selection alone, without features, so the expanding window can count a day's
+    rows before deciding how many of them to keep.
+    """
     offsets = [stop.offset_m for stop in trip.stops]
     for index, point in enumerate(trip.track):
         if _hash(trip.start_date, trip.trip_id, index) % ORIGIN_STRIDE:
@@ -238,7 +245,6 @@ def training_rows(
         ahead = list(range(first_ahead, min(first_ahead + MAX_STOPS_AHEAD, len(trip.stops))))
         # Which targets to pair is also chosen by hash, before looking at labels.
         ahead.sort(key=lambda t: _hash("target", trip.trip_id, index, t))
-        origin = None
         taken = 0
         for target in ahead:
             if taken >= TARGETS_PER_ORIGIN:
@@ -252,18 +258,42 @@ def training_rows(
                 continue
             if not 0 < seconds <= MAX_LABEL_SECONDS:
                 continue
-            if origin is None:
-                origin = origin_from_track(trip.track, index, trip.stops)
-            features = gps_features(
-                origin,
-                trip.stops,
-                target,
-                start_date=trip.start_date,
-                means=means,
-                route_code=route_code,
-            )
             taken += 1
-            yield point.ts, features, seconds
+            yield index, target, seconds
+
+
+def training_rows(
+    trip: TripData,
+    means: SegmentMeans,
+    route_index: dict[str, int],
+    *,
+    keep_threshold: int | None = None,
+) -> Iterator[tuple[datetime, np.ndarray, float]]:
+    """(origin time, features, label) for the sampled origins on one trip.
+
+    `keep_threshold` (out of HASH_SCALE) thins the day for the expanding window,
+    by a hash of the pair and never of its label, as ADR-0061 does for Phase 5.
+    """
+    route_code = float(route_index.get(trip.route_id or "", -1))
+    origins: dict[int, Origin] = {}
+    for index, target, seconds in training_candidates(trip):
+        if (
+            keep_threshold is not None
+            and _hash("age", trip.trip_id, index, target) % HASH_SCALE >= keep_threshold
+        ):
+            continue
+        origin = origins.get(index)
+        if origin is None:
+            origin = origins[index] = origin_from_track(trip.track, index, trip.stops)
+        features = gps_features(
+            origin,
+            trip.stops,
+            target,
+            start_date=trip.start_date,
+            means=means,
+            route_code=route_code,
+        )
+        yield trip.track[index].ts, features, seconds
 
 
 def predict_context(
@@ -312,7 +342,15 @@ async def run_gps_model(
     test_to: date,
     *,
     source: str = SOURCE_GPS,
+    half_life_days: float | None = None,
+    budget_rows: int | None = None,
 ) -> dict[str, int]:
+    """Train on train_from..train_to and score test_from..test_to.
+
+    With `half_life_days` and `budget_rows`, training is the expanding window of
+    ADR-0061 with the identical keep rule (`keep_thresholds`): each day's rows are
+    kept with a probability that halves every half life, scaled to the budget.
+    """
     import lightgbm as lgb
 
     if train_to >= test_from:
@@ -342,28 +380,56 @@ async def run_gps_model(
         )
         route_index = {r: i for i, r in enumerate(sorted(row["route_id"] for row in route_ids))}
 
-        origin_times: list[datetime] = []
-        rows: list[np.ndarray] = []
-        labels: list[float] = []
-        for day in days_in(train_from, train_to):
-            trips = await load_day(conn, day)
-            before = len(rows)
-            for trip in trips.values():
-                for ts, features, label in training_rows(trip, means, route_index):
-                    origin_times.append(ts)
-                    rows.append(features)
-                    labels.append(label)
-            log.info(
-                "training day",
-                extra={"day": day.isoformat(), "trips": len(trips), "rows": len(rows) - before},
+        thresholds: dict[date, int] | None = None
+        if budget_rows is not None:
+            if half_life_days is None:
+                raise ValueError("budget_rows needs half_life_days")
+            # First pass: how many candidate rows each day has, labels unread.
+            counts: dict[date, int] = {}
+            for day in days_in(train_from, train_to):
+                trips = await load_day(conn, day)
+                counts[day] = sum(
+                    sum(1 for _ in training_candidates(trip)) for trip in trips.values()
+                )
+                log.info("counted day", extra={"day": day.isoformat(), "rows": counts[day]})
+            thresholds = keep_thresholds(
+                counts, train_to, half_life_days=half_life_days, budget_rows=budget_rows
             )
 
-    if not rows:
+        # Per day arrays, so the Python overhead of one row lives only for one day.
+        day_times: list[np.ndarray] = []
+        day_x: list[np.ndarray] = []
+        day_y: list[np.ndarray] = []
+        for day in days_in(train_from, train_to):
+            keep = None if thresholds is None else thresholds.get(day, 0)
+            if keep == 0:
+                continue
+            trips = await load_day(conn, day)
+            times: list[float] = []
+            rows: list[np.ndarray] = []
+            labels: list[float] = []
+            for trip in trips.values():
+                for ts, features, label in training_rows(
+                    trip, means, route_index, keep_threshold=keep
+                ):
+                    times.append(ts.timestamp())
+                    rows.append(features)
+                    labels.append(label)
+            if rows:
+                day_times.append(np.array(times))
+                day_x.append(np.vstack(rows).astype(np.float32))
+                day_y.append(np.array(labels, dtype=np.float32))
+            log.info(
+                "training day",
+                extra={"day": day.isoformat(), "trips": len(trips), "rows": len(rows)},
+            )
+
+    if not day_x:
         raise RuntimeError("no training rows")
 
-    order = np.argsort(np.array([t.timestamp() for t in origin_times]))
-    x_all = np.vstack(rows)[order]
-    y_all = np.array(labels)[order]
+    order = np.argsort(np.concatenate(day_times), kind="stable")
+    x_all = np.concatenate(day_x)[order]
+    y_all = np.concatenate(day_y)[order]
     boundary = int(len(y_all) * 0.8)
 
     categorical = [GPS_FEATURE_NAMES.index(name) for name in GPS_CATEGORICAL_FEATURES]
@@ -470,6 +536,8 @@ def main() -> None:
     for name in ("--train-from", "--train-to", "--test-from", "--test-to"):
         parser.add_argument(name, required=True, type=date.fromisoformat)
     parser.add_argument("--source", default=SOURCE_GPS)
+    parser.add_argument("--half-life-days", type=float, default=None)
+    parser.add_argument("--budget-rows", type=int, default=None)
     args = parser.parse_args()
 
     settings = Settings.from_env()
@@ -485,6 +553,8 @@ def main() -> None:
                 args.test_from,
                 args.test_to,
                 source=args.source,
+                half_life_days=args.half_life_days,
+                budget_rows=args.budget_rows,
             )
         finally:
             await pool.close()

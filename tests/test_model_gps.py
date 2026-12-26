@@ -134,3 +134,39 @@ def test_availability_never_goes_backwards():
 
     assert times == sorted(times)
     assert times[3] >= trip.track[2].ts + timedelta(seconds=300)
+
+
+# --- the expanding window ----------------------------------------------------
+
+
+def test_thinning_keeps_everything_at_full_threshold_and_nothing_at_zero() -> None:
+    from ontime_sd.features import HASH_SCALE
+    from ontime_sd.model_gps import training_candidates
+
+    trip = _trip()
+    candidates = list(training_candidates(trip))
+    assert candidates, "the fixture must produce training pairs"
+
+    full = list(training_rows(trip, MEANS, {"route-1": 0}, keep_threshold=HASH_SCALE))
+    none = list(training_rows(trip, MEANS, {"route-1": 0}, keep_threshold=0))
+    unthinned = list(training_rows(trip, MEANS, {"route-1": 0}))
+
+    assert len(full) == len(unthinned) == len(candidates)
+    assert none == []
+
+
+def test_which_rows_are_thinned_does_not_depend_on_the_label_values() -> None:
+    """Shifting every arrival by a few seconds changes labels, not which pairs survive."""
+    from ontime_sd.features import HASH_SCALE
+
+    trip = _trip()
+    shifted = _trip(
+        {seq: (at + timedelta(seconds=7), gap) for seq, (at, gap) in trip.arrivals.items()}
+    )
+    keep = HASH_SCALE // 2
+
+    def kept(t: TripData) -> list[datetime]:
+        return [ts for ts, _, _ in training_rows(t, MEANS, {"route-1": 0}, keep_threshold=keep)]
+
+    assert 0 < len(kept(trip)) < len(list(training_rows(trip, MEANS, {"route-1": 0})))
+    assert kept(trip) == kept(shifted)
