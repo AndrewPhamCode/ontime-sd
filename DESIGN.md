@@ -3533,3 +3533,26 @@ stop handling. Speed, which excludes dwell, ranks 7th (0.32M).
 
 **Next.** The second test: a later week, expanding window on both, after the
 `anchor_known_at` fix, so neither model is given pings early.
+
+**Second test, protocol fixed 2026-12-25 before any training.** This decides whether
+`lgbm_gps` is served live.
+- Data: `ontime_dec16`, the archived database dump of 2026-12-16 restored locally.
+  Pings and arrivals from Sep 28; arrivals end Dec 6, so the "later week" planned
+  above is not available anywhere locally. Instead: **Nov 9-15 and Nov 16-22**, the
+  README's headline weeks, on which no GPS model has been trained, tuned or scored.
+  Receive lag there checked first (median 43 s, p95 60 s on every sampled day, none
+  over 10 minutes), so the received-time origin rule behaves as on the first test.
+- Models, both with the expanding window of ADR-0061 (half life 28 days, budget 10M,
+  the same `keep_thresholds`), trained from Sep 28 through the day before each week:
+  `lgbm_exp_lag`, the anchor model with ADR-0078's receive lag; and `lgbm_gps_exp`,
+  this model, unchanged since the first test except for the expanding window.
+- Site: MTS minus the stop-and-route bias at the 10 minute horizon, built only from
+  MTS rows before each week (`scripts/site_vs_model.sql`'s definition).
+- Rows: MTS, `lgbm_exp_lag` and `lgbm_gps_exp` all present, `has_all_horizons`,
+  `ping_gap_seconds <= 180`. Query: `scripts/gps_vs_site.sql`, committed with this.
+- **Serve `lgbm_gps` live** only if, over both weeks, its MAE is lower than the
+  site's at all four horizons, AND lower than `lgbm_exp_lag`'s at 3 or more horizons
+  and no more than 1 s worse at any. Otherwise it is not served, and the reason is
+  recorded here.
+- Reported either way: MAE and p90 per horizon and per week, the share of one minute
+  rows pinned to the cutoff, and feature importance.
