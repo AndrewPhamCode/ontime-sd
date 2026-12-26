@@ -3438,3 +3438,65 @@ compression.
 
 **In an interview.** "I reversed my own decision when the facts it rested on changed, and
 wrote down which ones."
+
+## ADR-0078: An anchor is known only once the collector has received its ping
+
+**Status.** Accepted (2026-12-25).
+
+**Context.** `anchor_known_at` was the anchor's arrival plus its ping gap: the
+moment the vehicle STAMPED the later of the two pings that bracket the stop. The
+collector receives a ping later than that: feed latency plus the wait for the next
+15 second poll. Found while building ADR-0069, where choosing GPS origins by `ts`
+made `lgbm_gps` look 7.5 to 11.3 s better than it was. Measured on Nov 24, Dec 1 and
+Dec 5 (5% samples, about 25K arrivals): the confirming ping's `ingested_at` ran past
+`arrived_at + ping_gap` by a median 33 to 36 s, p90 about 70, p95 about 77, p99
+about 89, and was late for 88 to 91% of arrivals. So every backtest since ADR-0038
+let the model use an anchor about half a minute before a live system could have.
+
+**Decision.** `RECEIVE_LAG_SECONDS = 80` (`network_state.py`) is added to the
+anchor's known time everywhere it is used: the evaluation cutoff, the training
+prediction instant, and the route conditions. 80 s is about the p95, chosen to err
+against the model. It is a constant because the older weeks' scratch database has
+no pings to look the real receive time up in; a live model uses the real one.
+Tests: an anchor stamped before the cutoff but received after it is refused, and one
+received just before it is used; both fail without the change.
+
+**Result.** Re-scored Nov 9 to 22 with the same training rule (ADR-0061), source
+`lgbm_exp_lag`, on rows where MTS, the old and the fixed model all predicted
+(`scripts/site_vs_model_lag.sql`, written before the run). MAE in seconds:
+
+| horizon | MTS clamped | site | old model | fixed model | fixed vs site |
+|---|---|---|---|---|---|
+| 1 | 42.5 | 62.0 | 31.8 | 38.9 | 23.1 better |
+| 5 | 76.6 | 72.2 | 59.3 | 64.6 | 7.6 better |
+| 10 | 97.0 | 82.3 | 79.6 | 83.5 | 1.3 worse |
+| 20 | 127.5 | 116.9 | 107.8 | 110.2 | 6.7 better |
+
+The fix costs 7.1 / 5.3 / 3.9 / 2.4 s, most at short horizons where a stale anchor
+matters most. Against MTS the model is still lower at every horizon, by 8.6 / 15.6 /
+13.9 / 13.5% instead of the 25 / 23 / 18 / 16% previously reported. Against the site
+it loses at 10 minutes in both weeks (by 1.8 and 0.5 s), the horizon the site's bias
+is measured at.
+
+**Consequence.** By the rule set before this was run (serve the model live only if
+it beats the site at all four horizons), the anchor model is not served live. The
+README headline is corrected to these numbers. `lgbm_gps` (ADR-0069), which does not
+wait for an arrival, is the candidate instead.
+
+**Rejected.**
+- The median lag (about 35 s) instead of the p95. It would flatter the model on the
+  half of anchors that arrived later, and choosing it after seeing that 80 s loses at
+  10 minutes would be tuning against the test weeks. 80 s is not revisited on these
+  weeks.
+- Leaving the backtest as it was and correcting only the live path. The headline
+  would then describe a system that cannot exist.
+
+**Known limits.** The lag was measured on the merged-GPS weeks; Nov 9 to 22 were
+collected at a 30 s poll by one collector, where the wait for a poll is longer, so
+80 s may be closer to the median there than the p95. MTS's own predictions are
+selected by their feed time (Phase 4) and are not given the same lag, which if
+anything favours MTS in this table.
+
+**What breaks at scale.** Nothing new: a constant in two SQL expressions. A live
+model must use the real receive time, which needs `ingested_at` on the anchor's
+ping, not this constant.
