@@ -323,6 +323,47 @@ async def test_an_anchor_whose_interpolation_window_crosses_the_cutoff_is_refuse
     assert contexts == [], "an anchor that is not yet knowable must not be used"
 
 
+async def test_an_anchor_stamped_before_the_cutoff_but_received_after_is_refused(
+    conn: asyncpg.Connection,
+) -> None:
+    """The vehicle stamps its later bracketing ping before the cutoff, but the
+    collector only has it RECEIVE_LAG_SECONDS later, which is after the cutoff."""
+    from ontime_sd.network_state import RECEIVE_LAG_SECONDS
+
+    await _schedule(conn)
+    target = NOON + timedelta(minutes=10)
+    cutoff = target - timedelta(minutes=5)
+    # Arrival plus gap lands 10 s before the cutoff: knowable by the vehicle's clock,
+    # not by the collector's.
+    gap = 30
+    anchor_at = cutoff - timedelta(seconds=gap + 10)
+    assert RECEIVE_LAG_SECONDS > 10
+    await _arrival(conn, 1, anchor_at, ping_gap_seconds=gap)
+    await _arrival(conn, 3, target)
+    await _evaluation_row(conn, 5, target)
+
+    assert await load_evaluation_contexts(conn, TRAIN_DAY, TRAIN_DAY) == []
+
+
+async def test_an_anchor_received_just_before_the_cutoff_is_used(
+    conn: asyncpg.Connection,
+) -> None:
+    from ontime_sd.network_state import RECEIVE_LAG_SECONDS
+
+    await _schedule(conn)
+    target = NOON + timedelta(minutes=10)
+    cutoff = target - timedelta(minutes=5)
+    gap = 30
+    anchor_at = cutoff - timedelta(seconds=gap + RECEIVE_LAG_SECONDS + 1)
+    await _arrival(conn, 1, anchor_at, ping_gap_seconds=gap)
+    await _arrival(conn, 3, target)
+    await _evaluation_row(conn, 5, target)
+
+    contexts = await load_evaluation_contexts(conn, TRAIN_DAY, TRAIN_DAY)
+    assert [c.anchor_sequence for c in contexts] == [1]
+    assert contexts[0].anchor_known_at == anchor_at + timedelta(seconds=gap + RECEIVE_LAG_SECONDS)
+
+
 async def test_an_arrival_after_the_cutoff_is_never_an_anchor(
     conn: asyncpg.Connection,
 ) -> None:

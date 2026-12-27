@@ -37,6 +37,18 @@ from datetime import date, datetime, timedelta
 
 import asyncpg
 
+# How long after an arrival's later bracketing ping the collector actually had that
+# ping. `arrived_at + ping_gap` is when the ping was STAMPED by the vehicle; the
+# collector receives it later (feed latency plus the wait for the next poll).
+# Measured 2026-12-24 on Nov 24, Dec 1 and Dec 5: the received time ran past
+# arrived_at + ping_gap by a median 33 to 36 s, p90 about 70, p95 about 77, p99
+# about 89, and was late for 88 to 91% of arrivals. 80 s is about the p95, chosen
+# to be conservative: a smaller value would let the backtest use anchors the live
+# system would not yet have. A live model uses the real receive time instead.
+# The scratch database for older weeks has no pings, which is why this is a
+# constant and not a per-ping lookup.
+RECEIVE_LAG_SECONDS = 80
+
 log = logging.getLogger(__name__)
 
 # Five minute buckets. Finer buckets cost memory for precision the signal does not
@@ -95,16 +107,17 @@ async def load_observations(
     """Every well observed arrival in the range, with its delay and the instant it
     became knowable.
 
-    `known_at` is the arrival plus its ping gap: the interpolation that produced
-    the arrival time needed the later of the two bracketing pings, so the value
-    does not exist until then.
+    `known_at` is the arrival plus its ping gap plus the collector's receive lag:
+    the interpolation that produced the arrival time needed the later of the two
+    bracketing pings, and the collector has that ping only some time after the
+    vehicle stamped it (RECEIVE_LAG_SECONDS).
     """
     return await conn.fetch(
         """
         select
             t.route_id,
             a.arrived_at,
-            a.arrived_at + (coalesce(a.ping_gap_seconds, 0) * interval '1 second')
+            a.arrived_at + ((coalesce(a.ping_gap_seconds, 0) + $4) * interval '1 second')
                 as known_at,
             extract(epoch from (
                 a.arrived_at at time zone 'America/Los_Angeles'
@@ -125,6 +138,7 @@ async def load_observations(
         first_day,
         last_day,
         max_ping_gap,
+        RECEIVE_LAG_SECONDS,
     )
 
 

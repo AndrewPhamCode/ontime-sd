@@ -31,7 +31,7 @@ import asyncpg
 import numpy as np
 
 from ontime_sd.config import SERVICE_TZ
-from ontime_sd.network_state import RouteConditions
+from ontime_sd.network_state import RECEIVE_LAG_SECONDS, RouteConditions
 from ontime_sd.segments import SegmentMeans
 
 log = logging.getLogger(__name__)
@@ -219,7 +219,7 @@ select
     ((extract(epoch from (a.arrived_at at time zone 'America/Los_Angeles')
               - a.start_date::timestamp) / 3600)::int) as hour_bin,
     extract(isodow from a.start_date) in (6, 7)      as is_weekend,
-    a.arrived_at + (coalesce(a.ping_gap_seconds, 0) * interval '1 second')
+    a.arrived_at + ((coalesce(a.ping_gap_seconds, 0) + RECEIVE_LAG) * interval '1 second')
                                                      as anchor_known_at,
     b.arrived_at                                     as actual_arrived_at,
     b.ping_gap_seconds                               as ping_gap_seconds,
@@ -265,6 +265,7 @@ where a.start_date between $1 and $2
 # 1,000,000. Hash based, like the far pair sample, so a rerun reproduces the same
 # rows. The salt keeps this choice independent of the far pair choice, which
 # hashes nearly the same string.
+_TRAINING_SQL = _TRAINING_SQL.replace("RECEIVE_LAG", str(RECEIVE_LAG_SECONDS))
 _TRAINING_SQL_SAMPLED = _TRAINING_SQL.replace(
     "from arrivals a\njoin arrivals b",
     "from arrivals a\n"
@@ -358,7 +359,7 @@ select
 from prediction_errors pe
 join lateral (
     select a.stop_sequence, a.stop_id, a.arrived_at,
-           a.arrived_at + (coalesce(a.ping_gap_seconds, 0) * interval '1 second')
+           a.arrived_at + ((coalesce(a.ping_gap_seconds, 0) + RECEIVE_LAG) * interval '1 second')
                as known_at
     from arrivals a
     where a.start_date = pe.start_date
@@ -375,7 +376,7 @@ join lateral (
       -- beat MTS at every horizon (0.63 against 0.93 minutes at one minute out);
       -- under this condition it does not. The apparent win was the leak. See
       -- ADR-0038.
-      and a.arrived_at + (coalesce(a.ping_gap_seconds, 0) * interval '1 second')
+      and a.arrived_at + ((coalesce(a.ping_gap_seconds, 0) + RECEIVE_LAG) * interval '1 second')
           <= pe.arrived_at - (pe.horizon_minutes * interval '1 minute')
     order by a.stop_sequence desc
     limit 1
@@ -391,6 +392,7 @@ where pe.source = 'mts'
   and sa.arrival_seconds is not null
   and sb.arrival_seconds is not null
 """
+_CONTEXT_SQL = _CONTEXT_SQL.replace("RECEIVE_LAG", str(RECEIVE_LAG_SECONDS))
 
 
 def _to_context(row: asyncpg.Record) -> Context:

@@ -15,19 +15,25 @@ MapLibre site shows the live map, the accuracy numbers and replays of real trips
 
 ## The result
 
-**The model's error is 16 to 25% lower than MTS's, at every horizon, on the same
+**The model's error is 9 to 16% lower than MTS's, at every horizon, on the same
 arrivals.** Two test weeks, Nov 9 to 22, 2026. Mean absolute error in seconds:
 
 | Prediction made | MTS | **Ours** | Lower by | p90, MTS vs ours | Arrivals |
 | --- | --- | --- | --- | --- | --- |
-| 1 minute out | 42.5 | **31.8** | 25% | 65 vs **60** | 949,203 |
-| 5 minutes out | 76.6 | **59.3** | 23% | 159 vs **126** | 934,594 |
-| 10 minutes out | 97.0 | **79.5** | 18% | 206 vs **167** | 907,946 |
-| 20 minutes out | 127.4 | **107.4** | 16% | 276 vs **228** | 812,514 |
+| 1 minute out | 42.5 | **38.9** | 9% | 65 vs **64** | 944,858 |
+| 5 minutes out | 76.6 | **64.6** | 16% | 159 vs **138** | 928,610 |
+| 10 minutes out | 97.0 | **83.5** | 14% | 206 vs **177** | 898,314 |
+| 20 minutes out | 127.5 | **110.2** | 14% | 276 vs **235** | 782,551 |
 
-It holds in each week on its own: at 20 minutes, 127.7 vs 107.4 in the first and
-127.1 vs 107.4 in the second. Reproduce with
-[`scripts/site_vs_model.sql`](scripts/site_vs_model.sql).
+It holds in each week on its own: at 20 minutes, 127.7 vs 110.4 in the first and
+127.1 vs 109.9 in the second. Reproduce with
+[`scripts/site_vs_model_lag.sql`](scripts/site_vs_model_lag.sql).
+
+**These numbers were corrected on 2026-12-25, downward.** The model had been treating
+a stop arrival as known when the bus's GPS stamped the confirming ping, but the
+collector receives that ping a median 33 to 36 seconds later. The backtest now waits
+80 seconds (about the 95th percentile), and the model's lead over MTS shrank from 16
+to 25% to these figures ([ADR-0078](DESIGN.md)).
 
 ### How it was scored, and why each rule is there
 
@@ -44,6 +50,10 @@ meaning it to.
   The MTS column gets the identical correction. Against MTS's raw output (49.8 s at
   one minute) the gap would look bigger; the table uses the fair one
   ([ADR-0044](DESIGN.md)).
+- **Only what had been received.** A stop arrival counts as known only once the
+  collector would have had the ping that confirms it, not when the bus stamped that
+  ping ([ADR-0078](DESIGN.md)). Skipping this made the model look up to 7 seconds
+  better than a live system could be.
 - **Trained only on the past.** Each test week's model is trained on days before it,
   and the segment travel-time statistics it uses carry a `fit_through_date` that is
   checked against the test window in code, not by convention
@@ -64,23 +74,25 @@ meaning it to.
 
 ### What the live site shows today
 
-**Not this model yet.** A stop's upcoming arrivals on the site are MTS's live
+**Not this model.** A stop's upcoming arrivals on the site are MTS's live
 prediction, shifted by the bias measured for that stop and route. Scored the same
 way, that correction is better than raw MTS at 5 to 20 minutes but worse at one
-minute, and the model beats it everywhere:
+minute. The model beats it at 1, 5 and 20 minutes and loses at 10 by 1.3 seconds:
 
 | Prediction made | MTS raw | What the site shows | Ours |
 | --- | --- | --- | --- |
-| 1 minute out | 49.8 | 62.2 | **31.8** |
-| 5 minutes out | 78.1 | 72.2 | **59.3** |
-| 10 minutes out | 97.5 | 82.2 | **79.5** |
-| 20 minutes out | 127.5 | 116.9 | **107.4** |
+| 1 minute out | 49.8 | 62.0 | **38.9** |
+| 5 minutes out | 78.1 | 72.2 | **64.6** |
+| 10 minutes out | 97.5 | **82.3** | 83.5 |
+| 20 minutes out | 127.5 | 116.9 | **110.2** |
 
 The site's bias here is built only from weeks before each test week, as the live
 site would have had it. It is worse at one minute because it applies the bias
-measured at ten minutes to every arrival. Serving the model live is the next step:
-each weekly model is now saved with everything it needs to predict again
-([ADR-0067](DESIGN.md)), and the API does not load one yet.
+measured at ten minutes to every arrival, which is also why it is hardest to beat
+there. The rule set before this was measured was to serve the model live only if it
+beats the site at every horizon, so this model is not served. A model that starts
+from the newest GPS ping instead of the last confirmed stop is being tested for it
+([ADR-0069](DESIGN.md)).
 
 ## How it got here
 
