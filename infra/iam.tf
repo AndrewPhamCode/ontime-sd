@@ -1,6 +1,6 @@
-# The instance reads its own secret and publishes its own metric. Nothing here
-# is broader than that: no wildcard resources beyond the metric namespace, which
-# CloudWatch does not scope by resource.
+# The instance reads its own secret, publishes its own metric and reads saved
+# models. Nothing here is broader than that: no wildcard resources beyond the
+# metric namespace, which CloudWatch does not scope by resource.
 
 data "aws_caller_identity" "current" {}
 
@@ -48,6 +48,16 @@ data "aws_iam_policy_document" "collector" {
       variable = "cloudwatch:namespace"
       values   = ["OnTimeSD"]
     }
+  }
+
+  # The live job (ADR-0079) downloads the model it serves: models/latest.json
+  # and the files it names. Read only, under models/ only: no list, no write, no
+  # delete. The weekly trainer is the only writer (trainer.tf, SaveModels).
+  statement {
+    sid       = "ReadSavedModels"
+    effect    = "Allow"
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.models.arn}/models/*"]
   }
 }
 
