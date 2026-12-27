@@ -18,6 +18,11 @@ feature list is not this code's FEATURE_NAMES, or whose format version it does
 not know. Refusing is the point: a model that loads with the wrong inputs fails
 silently, and a model that does not load fails loudly.
 
+The same layout holds the GPS model of ADR-0069. Which model a directory holds is
+told by its feature list: the caller says which list it builds, and a directory
+trained on the other list is refused, so a GPS model cannot be loaded as the
+anchor model or the reverse.
+
 Route conditions (`route_recent_delay_seconds`) are not saved: they are a reading
 of the fleet at prediction time, not something fitted (ontime_sd/network_state.py).
 """
@@ -96,6 +101,8 @@ def save_artifact(
     fit_through: date,
     route_index: dict[str, int],
     details: dict[str, Any],
+    feature_names: tuple[str, ...] = FEATURE_NAMES,
+    categorical_features: tuple[str, ...] = CATEGORICAL_FEATURES,
 ) -> dict[str, Any]:
     """Write one model to `directory` and return its manifest.
 
@@ -129,8 +136,8 @@ def save_artifact(
     manifest = {
         **details,
         "artifact_version": ARTIFACT_VERSION,
-        "feature_names": list(FEATURE_NAMES),
-        "categorical_features": list(CATEGORICAL_FEATURES),
+        "feature_names": list(feature_names),
+        "categorical_features": list(categorical_features),
         "fit_through": fit_through.isoformat(),
         "segment_rows": len(segment_rows),
         "routes": len(route_index),
@@ -156,8 +163,12 @@ class _TextSink:
         return len(text)
 
 
-def load_artifact(directory: Path) -> ModelArtifact:
-    """Load a saved model, or refuse with the reason it cannot be trusted."""
+def load_artifact(directory: Path, feature_names: tuple[str, ...] = FEATURE_NAMES) -> ModelArtifact:
+    """Load a saved model, or refuse with the reason it cannot be trusted.
+
+    `feature_names` is the list the caller will build rows with: FEATURE_NAMES for
+    the anchor model, GPS_FEATURE_NAMES for the GPS model.
+    """
     import lightgbm as lgb
 
     manifest_path = directory / MANIFEST_FILE
@@ -173,7 +184,7 @@ def load_artifact(directory: Path) -> ModelArtifact:
 
     # The column order of the feature matrix is the model's whole interface. A
     # model trained on a different list would read every column as the wrong one.
-    if manifest.get("feature_names") != list(FEATURE_NAMES):
+    if manifest.get("feature_names") != list(feature_names):
         raise ArtifactError(
             "the model was trained on a different feature list than this code builds"
         )
@@ -189,7 +200,7 @@ def load_artifact(directory: Path) -> ModelArtifact:
             raise ArtifactError(f"the manifest does not list {name}")
 
     booster = lgb.Booster(model_file=str(directory / MODEL_FILE))
-    if booster.feature_name() != list(FEATURE_NAMES):
+    if booster.feature_name() != list(feature_names):
         raise ArtifactError("the booster's own feature names do not match this code's")
 
     with gzip.open(directory / SEGMENTS_FILE, "rt", encoding="utf-8", newline="") as handle:

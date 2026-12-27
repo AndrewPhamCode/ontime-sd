@@ -28,6 +28,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 import asyncpg
 import numpy as np
@@ -58,7 +59,13 @@ from ontime_sd.model import (
     Prediction,
     store_predictions,
 )
-from ontime_sd.segments import SegmentMeans, fit_segment_stats, load_segment_means
+from ontime_sd.model_artifact import MODEL_FILE, save_artifact
+from ontime_sd.segments import (
+    SegmentMeans,
+    fit_segment_stats,
+    load_segment_means,
+    load_segment_rows,
+)
 
 log = logging.getLogger(__name__)
 
@@ -344,8 +351,12 @@ async def run_gps_model(
     source: str = SOURCE_GPS,
     half_life_days: float | None = None,
     budget_rows: int | None = None,
+    save_model_dir: Path | None = None,
 ) -> dict[str, int]:
     """Train on train_from..train_to and score test_from..test_to.
+
+    `save_model_dir` keeps the trained model in ADR-0067's layout, with the
+    GPS feature list in its manifest, so the live job can load it (ADR-0069).
 
     With `half_life_days` and `budget_rows`, training is the expanding window of
     ADR-0061 with the identical keep rule (`keep_thresholds`): each day's rows are
@@ -491,6 +502,46 @@ async def run_gps_model(
             test_from,
             test_to,
         )
+        params: dict[str, object] = {
+            **LGBM_PARAMS,
+            "num_boost_round": best_rounds,
+            "origin_stride": ORIGIN_STRIDE,
+            "targets_per_origin": TARGETS_PER_ORIGIN,
+            "half_life_days": half_life_days,
+            "budget_rows": budget_rows,
+            "importance": importance,
+        }
+        mae_by_horizon = {str(r["horizon_minutes"]): r["mae_seconds"] for r in mae}
+        if save_model_dir is not None:
+            # Saved before model_runs is written, so the row names the exact file.
+            manifest = save_artifact(
+                save_model_dir,
+                booster=booster,
+                segment_rows=await load_segment_rows(conn, feed_version, train_to),
+                fit_through=means.fit_through,
+                route_index=route_index,
+                details={
+                    "source": source,
+                    "train_from": train_from.isoformat(),
+                    "train_to": train_to.isoformat(),
+                    "test_from": test_from.isoformat(),
+                    "test_to": test_to.isoformat(),
+                    "feed_version": feed_version,
+                    "best_rounds": best_rounds,
+                    "params": params,
+                    "train_rows": len(y_all),
+                    "test_rows": written,
+                    "mae_by_horizon": mae_by_horizon,
+                },
+                feature_names=GPS_FEATURE_NAMES,
+                categorical_features=GPS_CATEGORICAL_FEATURES,
+            )
+            params["model_sha256"] = manifest["files"][MODEL_FILE]
+            log.info(
+                "saved model",
+                extra={"directory": str(save_model_dir), "sha256": params["model_sha256"]},
+            )
+
         await conn.execute(
             """
             insert into model_runs (source, train_from, train_to, test_from, test_to,
@@ -506,16 +557,8 @@ async def run_gps_model(
             len(y_all),
             written,
             json.dumps(list(GPS_FEATURE_NAMES)),
-            json.dumps(
-                {
-                    **LGBM_PARAMS,
-                    "num_boost_round": best_rounds,
-                    "origin_stride": ORIGIN_STRIDE,
-                    "targets_per_origin": TARGETS_PER_ORIGIN,
-                    "importance": importance,
-                }
-            ),
-            json.dumps({source: {str(r["horizon_minutes"]): r["mae_seconds"] for r in mae}}),
+            json.dumps(params),
+            json.dumps({source: mae_by_horizon}),
             f"ADR-0069 experiment; segment stats fit through {means.fit_through}",
         )
 
@@ -538,6 +581,7 @@ def main() -> None:
     parser.add_argument("--source", default=SOURCE_GPS)
     parser.add_argument("--half-life-days", type=float, default=None)
     parser.add_argument("--budget-rows", type=int, default=None)
+    parser.add_argument("--save-model", type=Path, default=None, metavar="DIR")
     args = parser.parse_args()
 
     settings = Settings.from_env()
@@ -555,6 +599,7 @@ def main() -> None:
                 source=args.source,
                 half_life_days=args.half_life_days,
                 budget_rows=args.budget_rows,
+                save_model_dir=args.save_model,
             )
         finally:
             await pool.close()

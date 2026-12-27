@@ -165,3 +165,67 @@ def test_an_unknown_format_version_is_refused(tmp_path: Path) -> None:
 def test_a_directory_with_no_manifest_is_refused(tmp_path: Path) -> None:
     with pytest.raises(ArtifactError, match="no manifest"):
         load_artifact(tmp_path)
+
+
+def _gps_booster():
+    import lightgbm as lgb
+
+    from ontime_sd.gps_features import GPS_CATEGORICAL_FEATURES, GPS_FEATURE_NAMES
+
+    rng = np.random.default_rng(11)
+    x = rng.normal(size=(400, len(GPS_FEATURE_NAMES)))
+    x[:, GPS_FEATURE_NAMES.index("route_index")] = rng.integers(0, len(ROUTES), size=400)
+    y = x[:, GPS_FEATURE_NAMES.index("segment_sum_seconds")] * 30 + rng.normal(size=400)
+    dataset = lgb.Dataset(
+        x,
+        label=y,
+        feature_name=list(GPS_FEATURE_NAMES),
+        categorical_feature=[GPS_FEATURE_NAMES.index(n) for n in GPS_CATEGORICAL_FEATURES],
+    )
+    booster = lgb.train(
+        {"objective": "l1", "num_leaves": 7, "verbose": -1, "min_data_in_leaf": 5},
+        dataset,
+        num_boost_round=20,
+    )
+    return booster, x
+
+
+def _save_gps(directory: Path) -> tuple[object, np.ndarray]:
+    from ontime_sd.gps_features import GPS_CATEGORICAL_FEATURES, GPS_FEATURE_NAMES
+
+    booster, x = _gps_booster()
+    save_artifact(
+        directory,
+        booster=booster,
+        segment_rows=ROWS,
+        fit_through=FIT_THROUGH,
+        route_index=ROUTES,
+        details={"source": "lgbm_gps", "test_from": "2026-11-23"},
+        feature_names=GPS_FEATURE_NAMES,
+        categorical_features=GPS_CATEGORICAL_FEATURES,
+    )
+    return booster, x
+
+
+def test_a_gps_model_round_trips_when_loaded_with_the_gps_feature_list(tmp_path: Path) -> None:
+    from ontime_sd.gps_features import GPS_FEATURE_NAMES
+
+    booster, x = _save_gps(tmp_path)
+    loaded = load_artifact(tmp_path, feature_names=GPS_FEATURE_NAMES)
+    assert np.array_equal(loaded.booster.predict(x), booster.predict(x))
+    assert loaded.manifest["feature_names"] == list(GPS_FEATURE_NAMES)
+    assert loaded.route_index == ROUTES
+
+
+def test_a_gps_model_is_refused_by_the_anchor_model_loader(tmp_path: Path) -> None:
+    _save_gps(tmp_path)
+    with pytest.raises(ArtifactError, match="different feature list"):
+        load_artifact(tmp_path)
+
+
+def test_an_anchor_model_is_refused_by_the_gps_model_loader(tmp_path: Path) -> None:
+    from ontime_sd.gps_features import GPS_FEATURE_NAMES
+
+    _save(tmp_path)
+    with pytest.raises(ArtifactError, match="different feature list"):
+        load_artifact(tmp_path, feature_names=GPS_FEATURE_NAMES)
