@@ -3439,6 +3439,150 @@ compression.
 **In an interview.** "I reversed my own decision when the facts it rested on changed, and
 wrote down which ones."
 
+## ADR-0069: Predict from the newest GPS ping instead of the last confirmed stop
+
+**Status.** Accepted (2026-12-25): passed the second test, the rule fixed before training.
+
+**Problem.** The Phase 5 model predicts from an anchor, the last stop the trip was
+confirmed to have reached. On 2026-11-25, sampled across about 12,000 scored rows,
+the anchor was a median of 73 to 87 seconds old at the moment of prediction (p90
+200 s at one minute out, 483 s at twenty), while the newest GPS ping was a median
+of 15 seconds old (p90 about 41 s) and existed for every row. At one minute out the
+anchor is older than the time left, which is why about 10% of one minute predictions
+land in the past and are pinned to the cutoff. That day uses GPS merged from two
+collectors, so it is denser than usual and these ages are on the fresh side.
+
+**Decision under test.** `lgbm_gps` (`ontime_sd/model_gps.py`): the same LightGBM
+setup, predicting the time from the newest track point at or before the cutoff to
+the target stop. Features (`ontime_sd/gps_features.py`): distance still to go, stops
+ahead, scheduled time remaining from the bus's position, delay at that position, the
+terminal hold (ADR-0059), whether the bus is standing at a stop and for how long,
+speed over the last two minutes of movement, the historical time for the rest of the
+current segment plus the segments after it, and the existing time, route and progress
+features.
+
+**Leakage, each rule with a test.**
+- Only track points at or before the cutoff. `build_track` is causal, so a track cut
+  at a point equals one built from the pings up to it.
+- No feature is given the prediction instant; in the evaluation it equals arrival
+  minus horizon (ADR-0044). The function's signature does not take it.
+- Training origins are a hash of the trip and the point's index, and targets a hash
+  of the origin and stop. Neither sees an arrival, so the sample cannot lean toward
+  easy labels or learn the 1, 5, 10, 20 minute grid.
+- Segment means fit through the last training day, checked against the test window.
+
+**Noise from a bus standing at a stop.** Offsets are monotonic, so GPS wobble at a
+stop does not move the bus backwards. A run of points within the dwell radius of one
+stop marks the bus as at that stop, with the time it has waited so far. Steps inside
+that run are left out of the speed, so waiting does not read as a slow bus; a bus
+that has only waited has no speed (missing, not zero).
+
+**Protocol, fixed before running.**
+- Data: the local database, where GPS pings exist (Nov 22 on).
+- Train Nov 23 to 29, test Nov 30 to Dec 6, both models on the same days with the
+  same code otherwise: `lgbm_ref` (the current model, 7 day window) and `lgbm_gps`.
+- Scored on rows where MTS, `lgbm_ref` and `lgbm_gps` all have a prediction, label
+  filter `ping_gap_seconds <= 180`, `has_all_horizons`.
+- **Adopt for a second test** if `lgbm_gps` has lower MAE at 3 or more of the 4
+  horizons and is no more than 1 second worse at any. Otherwise it is recorded here
+  as not working.
+- Reported either way: MAE and p90 per horizon, the share of one minute rows pinned
+  to the cutoff for each model, and the importance of the at-stop features.
+- Nothing is tuned on the test week. If it passes, the second test is a later week
+  with the expanding window before the weekly job changes.
+
+**Known limits of this test.** One week, merged GPS (denser than the clean weeks
+in the README headline), and a 7 day training window. It compares model with model on
+the same rows; it is not a new headline against MTS.
+
+**Result, 2026-12-24. Passed the first test.** Rows: 649,068 / 641,305 / 625,848 /
+567,221 at 1 / 5 / 10 / 20 minutes, `scripts/gps_vs_anchor.sql`. MAE in seconds:
+
+| horizon | MTS clamped | lgbm_ref | lgbm_gps | gps - ref | p90 ref / gps | pinned ref / gps |
+|---|---|---|---|---|---|---|
+| 1 | 69.3 | 30.2 | 28.8 | -1.5 | 60 / 60 | 10.2% / 3.8% |
+| 5 | 91.3 | 58.2 | 53.5 | -4.7 | 123 / 113 | 0.8% / 0.2% |
+| 10 | 108.3 | 81.6 | 74.2 | -7.4 | 171 / 158 | 0.5% / 0.1% |
+| 20 | 135.2 | 116.9 | 107.4 | -9.5 | 254 / 233 | 0.2% / 0.0% |
+
+Lower at 4 of 4 horizons, so the rule's "3 or more, no more than 1 s worse" holds.
+
+**A leak found in the first run, and fixed before this result.** The first run chose
+the origin by the ping's `ts`, the vehicle's clock. The collector receives a ping a
+median 43 s later (p90 56 s, p99 66 s, measured on Dec 1), so origins used pings not
+yet received at the cutoff. That run beat `lgbm_ref` by 7.5 / 8.1 / 10.0 / 11.3 s and
+is discarded. The origin is now the newest point received by the cutoff, using the
+running max of `ingested_at` so the dwell and speed look back is also received
+(tests: `test_origin_is_the_newest_ping_received_by_the_cutoff_not_the_newest_stamped`,
+`test_availability_never_goes_backwards`). 4,439 rows had no received ping and were
+dropped, along with their stale rows from the first run.
+
+**The same flaw is in the anchor model, so this comparison is conservative.**
+`anchor_known_at` is the arrival plus its ping gap, also on the vehicle clock, so
+`lgbm_ref`, the production `lgbm` and the README headline assume the confirming ping
+about 43 s before it was received. `lgbm_ref` keeps that head start here. Correcting it
+is a separate change and will lower the headline gain over MTS by an amount not yet
+measured.
+
+**Where the gain comes from.** It grows with the horizon (1.5 s at 1 minute, 9.5 s at
+20), and pinned one minute rows fall from 10.2% to 3.8%. Of the at-stop features,
+`dwell_seconds` (gain 0.12M), `hold_seconds` (0.12M) and `at_stop` (0.05M) rank low
+against `segment_sum_seconds` (31.4M), `scheduled_remaining_seconds` (5.6M) and
+`delay_seconds` (2.4M): the win is mostly the fresher position and delay, not the
+stop handling. Speed, which excludes dwell, ranks 7th (0.32M).
+
+**Next.** The second test: a later week, expanding window on both, after the
+`anchor_known_at` fix, so neither model is given pings early.
+
+**Second test, protocol fixed 2026-12-25 before any training.** This decides whether
+`lgbm_gps` is served live.
+- Data: `ontime_dec16`, the archived database dump of 2026-12-16 restored locally.
+  Pings and arrivals from Sep 28; arrivals end Dec 6, so the "later week" planned
+  above is not available anywhere locally. Instead: **Nov 9-15 and Nov 16-22**, the
+  README's headline weeks, on which no GPS model has been trained, tuned or scored.
+  Receive lag there checked first (median 43 s, p95 60 s on every sampled day, none
+  over 10 minutes), so the received-time origin rule behaves as on the first test.
+- Models, both with the expanding window of ADR-0061 (half life 28 days, budget 10M,
+  the same `keep_thresholds`), trained from Sep 28 through the day before each week:
+  `lgbm_exp_lag`, the anchor model with ADR-0078's receive lag; and `lgbm_gps_exp`,
+  this model, unchanged since the first test except for the expanding window.
+- Site: MTS minus the stop-and-route bias at the 10 minute horizon, built only from
+  MTS rows before each week (`scripts/site_vs_model.sql`'s definition).
+- Rows: MTS, `lgbm_exp_lag` and `lgbm_gps_exp` all present, `has_all_horizons`,
+  `ping_gap_seconds <= 180`. Query: `scripts/gps_vs_site.sql`, committed with this.
+- **Serve `lgbm_gps` live** only if, over both weeks, its MAE is lower than the
+  site's at all four horizons, AND lower than `lgbm_exp_lag`'s at 3 or more horizons
+  and no more than 1 s worse at any. Otherwise it is not served, and the reason is
+  recorded here.
+- Reported either way: MAE and p90 per horizon and per week, the share of one minute
+  rows pinned to the cutoff, and feature importance.
+
+**Second test result (2026-12-25): passed.** MAE in seconds over both weeks, the same
+rows for every column (`scripts/gps_vs_site.sql`):
+
+| Horizon | MTS clamped | Site | `lgbm_exp_lag` | `lgbm_gps_exp` | GPS vs site | GPS vs anchor | n |
+|---|---|---|---|---|---|---|---|
+| 1 min | 49.8 | 62.0 | 38.9 | 30.0 | -31.9 | -8.9 | 944,858 |
+| 5 min | 78.1 | 72.2 | 64.7 | 54.7 | -17.4 | -10.0 | 928,610 |
+| 10 min | 97.5 | 82.3 | 83.7 | 74.6 | -7.6 | -9.1 | 898,314 |
+| 20 min | 127.5 | 116.9 | 110.5 | 102.9 | -13.9 | -7.5 | 782,550 |
+
+- Beats the site at all four horizons in each week separately too (week of Nov 9:
+  -31.1/-16.5/-6.9/-14.1; week of Nov 16: -33.2/-18.8/-8.8/-13.7). Beats the anchor
+  model at all four. Both conditions of the rule hold.
+- p90 (site / anchor / GPS): 122/64/60, 145/138/115, 170/177/156, 251/235/215.
+- One minute rows pinned to the cutoff: 15.0% anchor, 3.2% GPS.
+- Importance (gain share, both weeks alike): `segment_sum_seconds` 78%,
+  `scheduled_remaining_seconds` 12%, `delay_seconds` 4%, `route_index` 2%.
+- Both trainings stopped at the 2000 round cap (`LGBM_MAX_ROUNDS`), so validation
+  loss was still falling. Left as is: raising it is tuning, and it would be done on a
+  validation split, never on these weeks.
+- The anchor model's numbers match ADR-0078's re-score to 0.2 s, a check that the
+  restored database and the laptop database agree.
+
+**Next.** Serve `lgbm_gps` live: the plan for the window model, adapted to this
+model's per-ping inputs, goes to Andrew for approval before any code.
+
 ## ADR-0078: An anchor is known only once the collector has received its ping
 
 **Status.** Accepted (2026-12-25).
