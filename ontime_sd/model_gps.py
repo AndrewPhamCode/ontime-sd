@@ -155,6 +155,25 @@ async def load_day(conn: asyncpg.Connection, day: date) -> dict[str, TripData]:
     trips = await conn.fetch(_TRIPS_SQL, day)
     if not trips:
         return {}
+    labels: dict[str, dict[int, tuple[datetime, int | None]]] = defaultdict(dict)
+    for r in await conn.fetch(_ARRIVALS_SQL, day):
+        labels[r["trip_id"]][r["stop_sequence"]] = (r["arrived_at"], r["ping_gap_seconds"])
+    return await assemble_trips(conn, day, trips, await conn.fetch(_PINGS_SQL, day), labels)
+
+
+async def assemble_trips(
+    conn: asyncpg.Connection,
+    day: date,
+    trips: list[asyncpg.Record],
+    ping_rows: list[asyncpg.Record],
+    labels: dict[str, dict[int, tuple[datetime, int | None]]],
+) -> dict[str, TripData]:
+    """TripData for `trips` (trip_id, vehicle_id, feed_version, route_id, shape_id).
+
+    Shared by training (`load_day`, every ping of the day) and the live job
+    (ontime_sd/live_gps.py, only the pings received so far), so the stops, the
+    shape and the track are built by the same code on both sides.
+    """
 
     by_feed: dict[str, list[asyncpg.Record]] = defaultdict(list)
     for row in trips:
@@ -181,13 +200,9 @@ async def load_day(conn: asyncpg.Connection, day: date) -> dict[str, TripData]:
         for shape_id, shape_points in points.items():
             shapes[(feed_version, shape_id)] = tuple(shape_points)
 
-    labels: dict[str, dict[int, tuple[datetime, int | None]]] = defaultdict(dict)
-    for r in await conn.fetch(_ARRIVALS_SQL, day):
-        labels[r["trip_id"]][r["stop_sequence"]] = (r["arrived_at"], r["ping_gap_seconds"])
-
     pings: dict[tuple[str, str], list[Ping]] = defaultdict(list)
     ingested: dict[tuple[str, str], dict[datetime, datetime]] = defaultdict(dict)
-    for r in await conn.fetch(_PINGS_SQL, day):
+    for r in ping_rows:
         key = (r["trip_id"], r["vehicle_id"])
         pings[key].append(Ping(r["ts"], r["lat"], r["lon"]))
         seen = ingested[key].get(r["ts"])
@@ -224,11 +239,18 @@ def available_times(track: list[TrackPoint], ingested: dict[datetime, datetime])
 
     A running max, so it never decreases and the origin's whole history is known
     by the time the origin is: the dwell and speed look back over earlier points.
+
+    A point counts as received no earlier than its own ts: a position cannot be
+    known before the moment it describes. Some pings carry a ts minutes after the
+    collector received them (12,840 of 729,012 on Dec 2, a clock fault in the
+    feed); without this the live job, which has no later pings to hold such a
+    point back, would start a prediction from a position in the future. It can
+    only make an origin later, never earlier.
     """
     out: list[datetime] = []
     latest: datetime | None = None
     for point in track:
-        at = ingested.get(point.ts, point.ts)
+        at = max(ingested.get(point.ts, point.ts), point.ts)
         latest = at if latest is None or at > latest else latest
         out.append(latest)
     return out
