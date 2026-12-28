@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Analysis } from './views/Analysis';
 import { Drive } from './views/Drive';
+import { LiveDrive, type Ride } from './views/LiveDrive';
 import { MapApp } from './views/MapApp';
 import { SettingsProvider, useSettings } from './settings/SettingsContext';
 import { SettingsPanel } from './settings/SettingsPanel';
@@ -30,6 +31,7 @@ export function App() {
 function Shell() {
   const [tab, setTab] = useState<Tab>('map');
   const [theme, toggleTheme] = useTheme();
+  const [ride, setRide] = useState<Ride | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const { settings } = useSettings();
   // A screenshot of a configured app should not be mistakable for a screenshot
@@ -59,7 +61,10 @@ function Shell() {
                 role="tab"
                 aria-selected={tab === 'drive'}
                 className={tab === 'drive' ? 'tab active' : 'tab'}
-                onClick={() => setTab('drive')}
+                onClick={() => {
+                  setRide(null);
+                  setTab('drive');
+                }}
               >
                 Drive
               </button>
@@ -103,12 +108,23 @@ function Shell() {
           theme={theme}
           onToggleTheme={toggleTheme}
           onShowEvidence={() => setTab('analysis')}
-          onShowDrive={() => setTab('drive')}
+          onShowDrive={() => {
+            setRide(null);
+            setTab('drive');
+          }}
+          onRide={(next) => {
+            setRide(next);
+            setTab('drive');
+          }}
           onOpenSettings={() => setSettingsOpen(true)}
           modified={modified}
         />
       ) : tab === 'drive' ? (
-        <Drive day={theme === 'light'} />
+        ride ? (
+          <LiveDrive ride={ride} day={theme === 'light'} onExit={() => setTab('map')} />
+        ) : (
+          <Drive day={theme === 'light'} />
+        )
       ) : (
         <div className="scroll-area">
           <Analysis onOpenSettings={() => setSettingsOpen(true)} />

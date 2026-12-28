@@ -8,6 +8,7 @@ import {
 } from '../api/client';
 import { useApi } from '../lib/useApi';
 import { useVehicles } from '../lib/useVehicles';
+import type { Ride } from './LiveDrive';
 import { GlassButton, Icons, MapMenu, type MenuItem } from '../map/MapControls';
 import {
   MapView,
@@ -31,6 +32,7 @@ interface Props {
   onToggleTheme: () => void;
   onShowEvidence: () => void;
   onShowDrive: () => void;
+  onRide: (ride: Ride) => void;
   onOpenSettings: () => void;
   /** Any setting moved off the project default, so the map says so. */
   modified: boolean;
@@ -44,6 +46,7 @@ export function MapApp({
   onToggleTheme,
   onShowEvidence,
   onShowDrive,
+  onRide,
   onOpenSettings,
   modified,
 }: Props) {
@@ -254,6 +257,7 @@ export function MapApp({
           <StopArrivals
             stopId={selected}
             onShowEvidence={onShowEvidence}
+            onRide={onRide}
             onClose={() => {
               setSelected(null);
               setSnap('peek');

@@ -3644,3 +3644,41 @@ anything favours MTS in this table.
 **What breaks at scale.** Nothing new: a constant in two SQL expressions. A live
 model must use the real receive time, which needs `ingested_at` on the anchor's
 ping, not this constant.
+
+## ADR-0080: Drive can follow a running trip, a fixed delay behind real time
+
+**Status:** Accepted. Adds to ADR-0055, which stays as it is for replays.
+
+A "Ride along" button on each arrival at a stop opens Drive on that trip's bus, with
+the time MTS expects it at your stop and the time we do.
+
+**Decision.** The bus is drawn 100 seconds behind real time, always between two
+positions it really reported. The countdown to your stop uses the current time.
+`GET /api/live/trips/{trip_id}` reads stored pings, MTS's newest prediction per
+stop and the live GPS job's rows; no model runs in a request. Where there is no
+fresh GPS row, "ours" is MTS less the measured bias, and the screen says which of
+the two it is. Simulated traffic is off.
+
+**Why 100 seconds.** Measured on the last day of pings in the local database: a ping
+reaches the collector a median 44 s after the bus stamps it (p90 57 s), and the
+next follows about 30 s later. So the newest ping held is up to 76 s old at the
+median and 94 s at p90. My first proposal of 45 to 60 s would have left the bus
+standing still waiting for data much of the time.
+
+**Rejected.** Guessing forward from the last position: it looks current, but the bus
+overshoots stops and red lights and then jumps back, and it would show something
+that did not happen. A delay that adapts to each bus's lag: smoother on a good
+feed, but the replay clock would speed up and slow down, which reads as the bus
+doing so.
+
+**Known limits.** About one gap in ten is longer than the delay covers: the bus
+waits, then moves on. A bus still finishing its previous trip has no position yet,
+so the screen says so instead of drawing one.
+
+**What breaks at scale.** Each rider polls every 5 s, and each poll reads the whole
+trip's pings, stops and shape. Fine for a few riders. With many, cache the response
+for a few seconds per trip and send the shape and stops only once.
+
+**In an interview.** "I could make it look live by guessing where the bus is. I
+measured how late positions arrive and drew it that far behind, so everything on
+screen happened, and only the arrival time is a prediction."
