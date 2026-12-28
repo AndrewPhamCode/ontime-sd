@@ -10,6 +10,7 @@ import {
 import { useSettings } from '../settings/SettingsContext';
 import { useParams } from '../settings/useParams';
 import { weakenedBy } from '../settings/settings';
+import type { Ride } from '../views/LiveDrive';
 
 /** Live arrivals at a stop: what MTS says, and what we think it really means.
  *
@@ -21,10 +22,12 @@ export function StopArrivals({
   stopId,
   onShowEvidence,
   onClose,
+  onRide,
 }: {
   stopId: string | null;
   onShowEvidence: () => void;
   onClose?: () => void;
+  onRide: (ride: Ride) => void;
 }) {
   const [data, setData] = useState<StopUpcoming | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -163,6 +166,17 @@ export function StopArrivals({
                     <span className="ours muted">no correction, not enough history</span>
                   )}
                 </div>
+                <button
+                  className="ride"
+                  onClick={() =>
+                    onRide({
+                      tripId: arrival.trip_id,
+                      stopSequence: arrival.stop_sequence,
+                    })
+                  }
+                >
+                  Ride along
+                </button>
                 {why ? (
                   <button className="why" onClick={onShowEvidence}>
                     {why} · see how we measured that

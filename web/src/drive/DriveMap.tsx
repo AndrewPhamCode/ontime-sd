@@ -443,6 +443,7 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
   // Stand the trees, signals and stop signs up once the scene, the trip and the file
   // have all arrived, in whichever order.
   useEffect(() => {
+    const model = modelRef.current;
     if (!has3d || !scene.current || !road || !model) return;
     const { corridor } = road;
     const points = (kind: string) =>
@@ -467,10 +468,13 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
       if (map.current?.getLayer(id))
         map.current.setLayoutProperty(id, 'visibility', 'none');
     if (lastArgs.current) updateRef.current(lastArgs.current[0], 0);
-  }, [has3d, furniture, model, road]);
+  }, [has3d, furniture, road]);
 
-  // New trip: load its road and stops, then put the camera at the start.
+  // New trip: load its road and stops, then put the camera at the start. Keyed on
+  // the road, which is built once per trip; a live trip gets a new model with
+  // every ping, and reloading then would jerk the camera.
   useEffect(() => {
+    const model = modelRef.current;
     const instance = map.current;
     if (!instance || !ready) return;
     const stops = instance.getSource('stops') as maplibregl.GeoJSONSource | undefined;
@@ -506,7 +510,7 @@ export const DriveMap = forwardRef<DriveMapHandle, Props>(function DriveMap(
     shownNext.current = -2;
     const [t, dt] = lastArgs.current ?? [now(), 1e6];
     updateRef.current(t, dt);
-  }, [model, road, ready, has3d]);
+  }, [road, ready, has3d]);
 
   useEffect(() => {
     if (map.current && ready && roads)
