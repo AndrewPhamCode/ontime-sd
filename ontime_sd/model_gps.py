@@ -28,6 +28,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 import asyncpg
 import numpy as np
@@ -58,7 +59,13 @@ from ontime_sd.model import (
     Prediction,
     store_predictions,
 )
-from ontime_sd.segments import SegmentMeans, fit_segment_stats, load_segment_means
+from ontime_sd.model_artifact import MODEL_FILE, save_artifact
+from ontime_sd.segments import (
+    SegmentMeans,
+    fit_segment_stats,
+    load_segment_means,
+    load_segment_rows,
+)
 
 log = logging.getLogger(__name__)
 
@@ -148,6 +155,25 @@ async def load_day(conn: asyncpg.Connection, day: date) -> dict[str, TripData]:
     trips = await conn.fetch(_TRIPS_SQL, day)
     if not trips:
         return {}
+    labels: dict[str, dict[int, tuple[datetime, int | None]]] = defaultdict(dict)
+    for r in await conn.fetch(_ARRIVALS_SQL, day):
+        labels[r["trip_id"]][r["stop_sequence"]] = (r["arrived_at"], r["ping_gap_seconds"])
+    return await assemble_trips(conn, day, trips, await conn.fetch(_PINGS_SQL, day), labels)
+
+
+async def assemble_trips(
+    conn: asyncpg.Connection,
+    day: date,
+    trips: list[asyncpg.Record],
+    ping_rows: list[asyncpg.Record],
+    labels: dict[str, dict[int, tuple[datetime, int | None]]],
+) -> dict[str, TripData]:
+    """TripData for `trips` (trip_id, vehicle_id, feed_version, route_id, shape_id).
+
+    Shared by training (`load_day`, every ping of the day) and the live job
+    (ontime_sd/live_gps.py, only the pings received so far), so the stops, the
+    shape and the track are built by the same code on both sides.
+    """
 
     by_feed: dict[str, list[asyncpg.Record]] = defaultdict(list)
     for row in trips:
@@ -174,13 +200,9 @@ async def load_day(conn: asyncpg.Connection, day: date) -> dict[str, TripData]:
         for shape_id, shape_points in points.items():
             shapes[(feed_version, shape_id)] = tuple(shape_points)
 
-    labels: dict[str, dict[int, tuple[datetime, int | None]]] = defaultdict(dict)
-    for r in await conn.fetch(_ARRIVALS_SQL, day):
-        labels[r["trip_id"]][r["stop_sequence"]] = (r["arrived_at"], r["ping_gap_seconds"])
-
     pings: dict[tuple[str, str], list[Ping]] = defaultdict(list)
     ingested: dict[tuple[str, str], dict[datetime, datetime]] = defaultdict(dict)
-    for r in await conn.fetch(_PINGS_SQL, day):
+    for r in ping_rows:
         key = (r["trip_id"], r["vehicle_id"])
         pings[key].append(Ping(r["ts"], r["lat"], r["lon"]))
         seen = ingested[key].get(r["ts"])
@@ -217,11 +239,18 @@ def available_times(track: list[TrackPoint], ingested: dict[datetime, datetime])
 
     A running max, so it never decreases and the origin's whole history is known
     by the time the origin is: the dwell and speed look back over earlier points.
+
+    A point counts as received no earlier than its own ts: a position cannot be
+    known before the moment it describes. Some pings carry a ts minutes after the
+    collector received them (12,840 of 729,012 on Dec 2, a clock fault in the
+    feed); without this the live job, which has no later pings to hold such a
+    point back, would start a prediction from a position in the future. It can
+    only make an origin later, never earlier.
     """
     out: list[datetime] = []
     latest: datetime | None = None
     for point in track:
-        at = ingested.get(point.ts, point.ts)
+        at = max(ingested.get(point.ts, point.ts), point.ts)
         latest = at if latest is None or at > latest else latest
         out.append(latest)
     return out
@@ -344,8 +373,12 @@ async def run_gps_model(
     source: str = SOURCE_GPS,
     half_life_days: float | None = None,
     budget_rows: int | None = None,
+    save_model_dir: Path | None = None,
 ) -> dict[str, int]:
     """Train on train_from..train_to and score test_from..test_to.
+
+    `save_model_dir` keeps the trained model in ADR-0067's layout, with the
+    GPS feature list in its manifest, so the live job can load it (ADR-0069).
 
     With `half_life_days` and `budget_rows`, training is the expanding window of
     ADR-0061 with the identical keep rule (`keep_thresholds`): each day's rows are
@@ -491,6 +524,46 @@ async def run_gps_model(
             test_from,
             test_to,
         )
+        params: dict[str, object] = {
+            **LGBM_PARAMS,
+            "num_boost_round": best_rounds,
+            "origin_stride": ORIGIN_STRIDE,
+            "targets_per_origin": TARGETS_PER_ORIGIN,
+            "half_life_days": half_life_days,
+            "budget_rows": budget_rows,
+            "importance": importance,
+        }
+        mae_by_horizon = {str(r["horizon_minutes"]): r["mae_seconds"] for r in mae}
+        if save_model_dir is not None:
+            # Saved before model_runs is written, so the row names the exact file.
+            manifest = save_artifact(
+                save_model_dir,
+                booster=booster,
+                segment_rows=await load_segment_rows(conn, feed_version, train_to),
+                fit_through=means.fit_through,
+                route_index=route_index,
+                details={
+                    "source": source,
+                    "train_from": train_from.isoformat(),
+                    "train_to": train_to.isoformat(),
+                    "test_from": test_from.isoformat(),
+                    "test_to": test_to.isoformat(),
+                    "feed_version": feed_version,
+                    "best_rounds": best_rounds,
+                    "params": params,
+                    "train_rows": len(y_all),
+                    "test_rows": written,
+                    "mae_by_horizon": mae_by_horizon,
+                },
+                feature_names=GPS_FEATURE_NAMES,
+                categorical_features=GPS_CATEGORICAL_FEATURES,
+            )
+            params["model_sha256"] = manifest["files"][MODEL_FILE]
+            log.info(
+                "saved model",
+                extra={"directory": str(save_model_dir), "sha256": params["model_sha256"]},
+            )
+
         await conn.execute(
             """
             insert into model_runs (source, train_from, train_to, test_from, test_to,
@@ -506,16 +579,8 @@ async def run_gps_model(
             len(y_all),
             written,
             json.dumps(list(GPS_FEATURE_NAMES)),
-            json.dumps(
-                {
-                    **LGBM_PARAMS,
-                    "num_boost_round": best_rounds,
-                    "origin_stride": ORIGIN_STRIDE,
-                    "targets_per_origin": TARGETS_PER_ORIGIN,
-                    "importance": importance,
-                }
-            ),
-            json.dumps({source: {str(r["horizon_minutes"]): r["mae_seconds"] for r in mae}}),
+            json.dumps(params),
+            json.dumps({source: mae_by_horizon}),
             f"ADR-0069 experiment; segment stats fit through {means.fit_through}",
         )
 
@@ -538,6 +603,7 @@ def main() -> None:
     parser.add_argument("--source", default=SOURCE_GPS)
     parser.add_argument("--half-life-days", type=float, default=None)
     parser.add_argument("--budget-rows", type=int, default=None)
+    parser.add_argument("--save-model", type=Path, default=None, metavar="DIR")
     args = parser.parse_args()
 
     settings = Settings.from_env()
@@ -555,6 +621,7 @@ def main() -> None:
                 source=args.source,
                 half_life_days=args.half_life_days,
                 budget_rows=args.budget_rows,
+                save_model_dir=args.save_model,
             )
         finally:
             await pool.close()

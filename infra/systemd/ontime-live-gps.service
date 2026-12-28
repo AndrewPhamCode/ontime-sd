@@ -1,0 +1,32 @@
+[Unit]
+Description=OnTime SD live GPS predictions, a pass every 30 s (ADR-0079)
+After=docker.service ontime-collector.service
+
+# Throttled like ontime-derive (ADR-0049): the collector must never stop. Measured
+# on a weekday evening, a pass is about 2.4 s and the process peaks under 200 MB,
+# so 400M leaves room. No swap, and OOMScoreAdjust marks this as the first thing
+# the kernel kills if memory runs out, ahead of the collector and Postgres. If it
+# dies its rows go stale and the API falls back to MTS plus bias.
+[Service]
+Type=simple
+User=ontime
+WorkingDirectory=/opt/ontime-sd
+Nice=10
+CPUWeight=20
+IOWeight=20
+MemoryMax=400M
+MemorySwapMax=0
+OOMScoreAdjust=500
+# Not a secret: the bucket is private, and this host can only read models/ in it.
+Environment=MODELS_BUCKET=ontime-sd-models-9f2c50503aeaec2ed67a9bc0f6
+Environment=AWS_DEFAULT_REGION=us-west-2
+Environment=LIVE_MODEL_CACHE=/var/lib/ontime-live/models
+StateDirectory=ontime-live
+ExecStart=/home/ontime/.local/bin/uv run --project /opt/ontime-sd ontime-live-gps
+Restart=always
+RestartSec=30
+StandardOutput=append:/var/log/ontime-sd/live-gps.log
+StandardError=append:/var/log/ontime-sd/live-gps.err.log
+
+[Install]
+WantedBy=multi-user.target

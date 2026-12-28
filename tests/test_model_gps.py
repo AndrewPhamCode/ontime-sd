@@ -170,3 +170,14 @@ def test_which_rows_are_thinned_does_not_depend_on_the_label_values() -> None:
 
     assert 0 < len(kept(trip)) < len(list(training_rows(trip, MEANS, {"route-1": 0})))
     assert kept(trip) == kept(shifted)
+
+
+def test_a_ping_stamped_after_it_was_received_is_not_usable_before_its_stamp():
+    """A clock fault puts some pings' ts minutes after receipt: never start from the future."""
+    from ontime_sd.model_gps import available_times
+
+    trip = _trip()
+    early = {p.ts: p.ts - timedelta(seconds=600) for p in trip.track}
+    times = available_times(trip.track, early)
+
+    assert all(at >= point.ts for at, point in zip(times, trip.track, strict=True))
