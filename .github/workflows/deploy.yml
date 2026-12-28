@@ -155,6 +155,12 @@ jobs:
               "chown ontime:ontime /var/log/ontime-sd/derive.log /var/log/ontime-sd/derive.err.log",
               "systemctl daemon-reload",
               "systemctl enable --now ontime-derive.timer",
+              "install -m 0644 /opt/ontime-sd/infra/systemd/ontime-live-gps.service /etc/systemd/system/",
+              "touch /var/log/ontime-sd/live-gps.log /var/log/ontime-sd/live-gps.err.log",
+              "chown ontime:ontime /var/log/ontime-sd/live-gps.log /var/log/ontime-sd/live-gps.err.log",
+              "systemctl daemon-reload",
+              "systemctl enable ontime-live-gps",
+              "systemctl restart ontime-live-gps",
               "systemctl restart ontime-api",
               "sleep 5",
               "systemctl is-active ontime-api"

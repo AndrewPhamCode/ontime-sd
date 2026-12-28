@@ -342,6 +342,7 @@ class ModelHolder:
 async def serve(pool: asyncpg.Pool, holder: ModelHolder) -> None:
     """Pass every PASS_SECONDS forever. A failed pass is logged and the next one runs."""
     checked = 0.0
+    warned = False
     while True:
         started = time.monotonic()
         if started - checked > MODEL_CHECK_SECONDS:
@@ -350,8 +351,12 @@ async def serve(pool: asyncpg.Pool, holder: ModelHolder) -> None:
         now = datetime.now(UTC)
         artifact = holder.servable(now.date())
         if artifact is None:
-            log.warning("no servable model, writing nothing")
+            # Once per stretch without a model, not every 30 s.
+            if not warned:
+                log.warning("no servable model, writing nothing")
+            warned = True
         else:
+            warned = False
             try:
                 async with pool.acquire() as conn:
                     stats = await run_pass(conn, artifact, now)
