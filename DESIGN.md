@@ -3645,6 +3645,83 @@ anything favours MTS in this table.
 model must use the real receive time, which needs `ingested_at` on the anchor's
 ping, not this constant.
 
+## ADR-0079: Serve the GPS model live from a capped job on the collector
+
+**Status:** Provisional (2026-12-28). Accepted once the first weekly GPS model is
+served and live scoring (below) has a week of numbers.
+
+The GPS model (ADR-0069) beat MTS and the anchor model at every horizon on two
+held-out fortnights, but only on recorded data. This is how it reaches the site.
+
+**Decision.**
+- **Training stays off the collector** (ADR-0049). The weekly run on a GitHub
+  runner trains the GPS model after the anchor week has loaded, scores it on the
+  week it has never seen, and uploads it to `models/gps/<week>/<run>/`. It moves
+  `models/gps/latest.json` only if the model beats MTS at every horizon on
+  identical rows, and writes the pointer last, so the job never sees a half
+  uploaded model. Its scored rows and its `model_runs` row stay on the runner,
+  because the site reads the newest `model_runs` row for its window.
+- **Inference runs in one job on the collector**, `ontime-live-gps`, every 30 s.
+  Each pass takes every trip with a ping received in the last 5 minutes, builds
+  features with the same code as training (`assemble_trips`, `gps_features`) from
+  only the pings received so far, predicts every stop ahead, and replaces those
+  trips' rows in `live_predictions` in one transaction.
+- **The job cannot crowd the poller.** systemd caps it at 400 MB with no swap,
+  `Nice=10`, CPU and IO weight 20, one LightGBM thread, and a high OOM score, so
+  if memory runs out the kernel kills it, not Postgres or the poller.
+- **Model changes are checked, not trusted.** The job reads the pointer hourly,
+  downloads to a staging folder, refuses a model whose hash differs from the
+  pointer or whose feature list is not the GPS one, and keeps the old model on any
+  failure. It serves nothing if the model was fit more than 21 days ago: a weekly
+  model is 9 days old when it lands and 16 when replaced.
+- **The API reads, it never predicts.** `/api/stops/{id}/upcoming` and
+  `/api/live/trips/{id}` use a live row under 90 s old (three passes), else MTS
+  less the measured bias. Each answer carries `our_basis`, `gps` or `corrected`,
+  and the site says "live model" only for `gps`.
+- `live_predictions` is an **unlogged** table: it is rewritten every 30 s, so a
+  crash that empties it costs one pass, and it adds no WAL.
+
+**Measured before deploying.**
+- **Load on the laptop:** the busiest weekday pass (475 trips, about 6,200
+  predictions) took a median 1.6 s to load and 0.35 s to predict, with the
+  process at 160 to 190 MB. On the collector it idles at 44 MB with 930 MB of the
+  box available.
+- **Parity:** over 23,673 trip-moments of Dec 2, live features matched the
+  training path's exactly wherever both chose the same origin ping (334,584
+  rows). The test found one bug first: 2% of pings are stamped after the
+  collector received them (a clock fault in the feed). Fixed by treating a ping
+  as available at the later of the two times, in training too. The remaining
+  1.5% differ because a late, out of order ping or a vehicle handover makes live
+  pick a newer origin, which is the live side being right.
+
+**Rejected.**
+- **Predicting inside the API request:** model load and feature building on the
+  request path of a 2 GB box, and the cost grows with riders, not buses.
+- **A managed endpoint (SageMaker, Lambda):** money the project does not spend,
+  and a network hop for a model that takes 0.35 s per pass on one core.
+- **A logged table, or keeping every live prediction:** about 6,000 rows every
+  30 s is roughly 18M row writes a day of WAL for data that is stale in 90 s.
+- **Serving the anchor model:** the GPS model beats it at every horizon (ADR-0069).
+- **No gate, or gating on the training score:** the gate is the held-out week,
+  the same standard as the headline, and a failed gate leaves the last good model.
+
+**Not done yet.** Live scoring. Offline MAE is not live MAE: pings arrive in
+bursts, feeds change and the bus lag is real. The plan is for the nightly job to
+score a sample of live rows against inferred arrivals, as source `lgbm_gps_live`,
+on the same rows as MTS. That needs a storage decision first, because the table
+above keeps only the newest row.
+
+**What breaks at scale.** One single-threaded pass over every running bus. At
+MTS's size it uses a few seconds of a 30 s budget; a system ten times larger
+would need passes split by route or the job moved to its own small instance. A
+t4g.small also runs on CPU credits: they stayed full through the weekly runs, and
+that is the number to watch.
+
+**In an interview.** "The model trains where compute is free and serves next to
+the data. I capped the serving job so it can only ever hurt itself, proved the
+live features equal the training ones, and the site only says 'model' where the
+model actually ran."
+
 ## ADR-0080: Drive can follow a running trip, a fixed delay behind real time
 
 **Status:** Accepted. Adds to ADR-0055, which stays as it is for replays.
