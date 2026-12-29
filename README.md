@@ -269,7 +269,7 @@ failures (HTTP 500s, slow responses, truncated protobuf, frozen timestamps).
 
 ## What has been verified
 
-- **628 Python and 158 web tests**, the Python ones run against a real Postgres in CI rather than mocks, because what
+- **634 Python and 158 web tests**, the Python ones run against a real Postgres in CI rather than mocks, because what
   matters is `ON CONFLICT` behaviour, composite keys and `timestamptz` handling.
 - **The schedule loads exactly**: 1,623,412 rows in 16.6 seconds, every table
   matching the raw files.
