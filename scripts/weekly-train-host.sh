@@ -27,6 +27,12 @@
 #      all history from the first collected day, thinned by age, ADR-0061)
 #   6  stream the results to the collector in one transaction per week, behind
 #      the arrival-match check, then rebuild the headline summary for the week
+#   7  export the GPS pings, train the GPS model (ADR-0069) on the same window,
+#      score it on the same week here, upload it, and point the live job
+#      (ontime_sd/live_gps.py) at it if it beats MTS at every horizon. Its
+#      scored rows are never loaded on the collector: the score goes in the
+#      model's manifest and in this log. Runs after step 6, so a GPS failure
+#      never holds back the site's weekly scores; it still fails the run.
 #
 # A week is only ever loaded whole. If anything fails, nothing partial is left
 # on the collector and the same week is picked again next run.
@@ -73,9 +79,11 @@ LOW='nice -n 19'
 ssm_run() {
   local params id status
   params="$(jq -n --arg c "$1" '{commands: [$c], executionTimeout: ["3000"]}')"
+  # `|| return 1` here and in export_to_s3: the GPS step calls these inside an
+  # `if`, where set -e is off, and an empty id would wait forever.
   id="$(aws ssm send-command --instance-ids "$C" --document-name AWS-RunShellScript \
         --parameters "$params" --timeout-seconds 600 \
-        --query Command.CommandId --output text)"
+        --query Command.CommandId --output text)" || return 1
   while :; do
     sleep 5
     status="$(aws ssm get-command-invocation --command-id "$id" --instance-id "$C" \
@@ -104,7 +112,7 @@ remote_sql() {
 export_to_s3() { # name, select
   local sql
   sql="\\copy ($2) to stdout csv"
-  ssm_run "set -euo pipefail; echo $(printf '%s\n' "$sql" | base64 | tr -d '\n') | base64 -d | $REMOTE_PSQL | $LOW gzip -1 | $LOW aws s3 cp - s3://$B/$PFX/$1.csv.gz" >/dev/null
+  ssm_run "set -euo pipefail; echo $(printf '%s\n' "$sql" | base64 | tr -d '\n') | base64 -d | $REMOTE_PSQL | $LOW gzip -1 | $LOW aws s3 cp - s3://$B/$PFX/$1.csv.gz" >/dev/null || return 1
   echo "    exported $1"
 }
 
@@ -212,7 +220,8 @@ fi
 echo "==> exporting from the collector ($FIRST_DAY .. $LAST_DAY)"
 # Static GTFS in dependency order, whole tables: they are the schedule, the same
 # for every week, and small next to the capture.
-STATIC="feed_versions agencies routes stops calendar calendar_dates service_dates trips stop_times"
+# shapes is only for the GPS model, which measures progress along the route.
+STATIC="feed_versions agencies routes stops shapes calendar calendar_dates service_dates trips stop_times"
 for t in $STATIC; do export_to_s3 "$t" "select * from $t"; done
 # All arrivals up to the end of the last test week, not just the two weeks. The
 # segment means are fitted on every arrival up to the train end (segments.py has
@@ -227,6 +236,98 @@ for t in $STATIC arrivals prediction_errors; do
   aws s3 cp "s3://$B/$PFX/$t.csv.gz" - | gunzip | $LOCAL -c "\\copy $t from stdin csv"
   echo "    $t: $($LOCAL -t -A -c "select count(*) from $t") rows"
 done
+
+# ------------------------------------------------------------------------- 7
+# Train, score and (on a real run) upload the GPS model for the week in
+# TRAIN_TO, TEST_FROM, TEST_TO and STAGE. Called in an `if`, where bash ignores
+# set -e, so every step returns on failure explicitly.
+GPS_FAILED=0
+PINGS_LOADED=0
+
+# GPS pings, from the first collected day to the end of the last test week:
+# training reads every day, scoring reads the test week. Only the columns the
+# model reads, and only pings it can use. Done here, after the anchor week has
+# loaded, so a ping export or a full disk can only cost the GPS model. One file
+# per week, so each collector command stays short (SSM) and is one index range
+# scan. Pings are most of the data, so the scratch copy (read only) is loaded
+# with no indexes, then gets the one index the model's per-day read uses.
+load_pings() {
+  local cols="vehicle_id, ts, trip_id, start_date, lat, lon, ingested_at" wk wk_end
+  local files=()
+  echo "==> exporting GPS pings ($FIRST_COLLECTED .. $LAST_DAY)"
+  wk="$FIRST_COLLECTED"
+  while [[ ! "$wk" > "$LAST_DAY" ]]; do
+    wk_end="$(date -u -d "$wk + 6 days" +%F)" || return 1
+    if [[ "$wk_end" > "$LAST_DAY" ]]; then wk_end="$LAST_DAY"; fi
+    # One line: psql's \copy does not take a query over several lines.
+    export_to_s3 "pings-$wk" "select $cols from vehicle_positions where start_date between '$wk' and '$wk_end' and trip_id is not null and lat is not null and lon is not null" || return 1
+    files+=("pings-$wk")
+    wk="$(date -u -d "$wk + 7 days" +%F)" || return 1
+  done
+  $LOCAL -c "alter table vehicle_positions drop constraint vehicle_positions_pkey;
+             drop index vehicle_positions_trip_idx, vehicle_positions_ts_idx;" || return 1
+  for f in "${files[@]}"; do
+    aws s3 cp "s3://$B/$PFX/$f.csv.gz" - | gunzip \
+      | $LOCAL -c "\\copy vehicle_positions ($cols) from stdin csv" || return 1
+  done
+  $LOCAL -c "create index vehicle_positions_trip_idx on vehicle_positions (start_date, trip_id, ts);
+             analyze vehicle_positions;" || return 1
+  echo "    vehicle_positions: $($LOCAL -t -A -c "select count(*) from vehicle_positions") rows"
+  echo "    runner disk used, free: $(df -h --output=used,avail / | tail -1)"
+  PINGS_LOADED=1
+}
+
+train_gps() {
+  local dir="$STAGE/gps" sha cmp pfx
+  if [[ "$PINGS_LOADED" == 0 ]]; then load_pings || return 1; fi
+  echo "==> GPS model: train $FIRST_COLLECTED..$TRAIN_TO  test $TEST_FROM..$TEST_TO"
+  # shellcheck disable=SC2086
+  uv run ontime-model-gps --train-from "$FIRST_COLLECTED" --train-to "$TRAIN_TO" \
+    --test-from "$TEST_FROM" --test-to "$TEST_TO" $TRAIN_ARGS --save-model "$dir" || return 1
+  sha="$(jq -r '.files["model.txt"]' "$dir/manifest.json")" || return 1
+  echo "    saved GPS model: $(du -sh "$dir" | cut -f1), sha256 ${sha:0:12}"
+
+  # MAE in seconds on the identical rows, under the headline's filter. Counts
+  # and averages only: these logs are public.
+  cmp="$($LOCAL -t -A -F ' ' -c "
+    select g.horizon_minutes, round(avg(m.abs_error_seconds), 1),
+           round(avg(a.abs_error_seconds), 1), round(avg(g.abs_error_seconds), 1), count(*)
+      from prediction_errors g
+      join prediction_errors m on m.source = 'mts' and m.start_date = g.start_date
+       and m.trip_id = g.trip_id and m.stop_sequence = g.stop_sequence
+       and m.horizon_minutes = g.horizon_minutes
+      join prediction_errors a on a.source = 'lgbm' and a.start_date = g.start_date
+       and a.trip_id = g.trip_id and a.stop_sequence = g.stop_sequence
+       and a.horizon_minutes = g.horizon_minutes
+     where g.source = 'lgbm_gps' and g.start_date between '$TEST_FROM' and '$TEST_TO'
+       and m.has_all_horizons and m.ping_gap_seconds <= 180
+     group by 1 order by 1")" || return 1
+  echo "    MAE on identical rows (seconds): horizon, MTS, anchor model, GPS model, rows"
+  sed 's/^/      /' <<<"$cmp"
+  # The live job serves this model in place of MTS plus bias, so it has to beat
+  # MTS at every horizon on the week it has never seen. A model that does not
+  # is kept in S3 for a look, but latest.json is left where it was.
+  local beats
+  beats="$(awk 'BEGIN{ok=1; n=0} {n++; if ($4 >= $2 || $5 == 0) ok=0} END{print (ok && n == 4) ? 1 : 0}' <<<"$cmp")"
+
+  if [[ "$DRY_RUN" == 1 ]]; then
+    echo "==> dry run: GPS model not uploaded (would be served: $([[ $beats == 1 ]] && echo yes || echo no))"
+    return 0
+  fi
+  pfx="models/gps/$TEST_FROM/$RUN"
+  aws s3 cp "$dir" "s3://$MODELS_BUCKET/$pfx/" --recursive --only-show-errors || return 1
+  echo "    GPS model uploaded to s3://$MODELS_BUCKET/$pfx/"
+  if [[ "$beats" != 1 ]]; then
+    echo "error: the GPS model does not beat MTS at every horizon; models/gps/latest.json not moved" >&2
+    return 1
+  fi
+  # Written last, so the live job only ever sees a model whose files are all up.
+  jq -n --arg test_from "$TEST_FROM" --arg prefix "$pfx" --arg run "$RUN" --arg sha256 "$sha" \
+     --arg fit_through "$(jq -r .fit_through "$dir/manifest.json")" \
+     '{test_from: $test_from, prefix: $prefix, run: $run, model_sha256: $sha256, fit_through: $fit_through}' \
+    | aws s3 cp - "s3://$MODELS_BUCKET/models/gps/latest.json" --only-show-errors || return 1
+  echo "    models/gps/latest.json now points at $pfx"
+}
 
 # ------------------------------------------------------------------------- 5, 6
 while read -r TRAIN_FROM TRAIN_TO TEST_FROM TEST_TO; do
@@ -345,6 +446,7 @@ SQL
 
   if [[ "$DRY_RUN" == 1 ]]; then
     echo "==> dry run: built the load for $TEST_FROM..$TEST_TO ($(wc -l < "$STAGE/scored.csv" | tr -d ' ') rows), not loading it"
+    train_gps || GPS_FAILED=1
     continue
   fi
   # The model goes up BEFORE the load. Once the load commits, model_runs has the
@@ -366,6 +468,13 @@ SQL
      '{test_from: $test_from, prefix: $prefix, run: $run, model_sha256: $sha256}' \
     | aws s3 cp - "s3://$MODELS_BUCKET/models/latest.json" --only-show-errors
   echo "    models/latest.json now points at $MODEL_PFX"
+
+  # After the load: the site's week is in whatever happens to the GPS model.
+  train_gps || GPS_FAILED=1
 done < "$WORK/windows.txt"
 
+if [[ "$GPS_FAILED" == 1 ]]; then
+  echo "error: the GPS model step failed (the anchor week above is loaded)" >&2
+  exit 1
+fi
 echo "==> done"
