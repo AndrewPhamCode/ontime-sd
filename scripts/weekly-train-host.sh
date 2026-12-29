@@ -116,35 +116,32 @@ export_to_s3() { # name, select
   echo "    exported $1"
 }
 
-# Did this run cost the collector any polls? Reads poll_log from RUN_START to
-# now and fails the job if vehicle positions went more than 60 s without a
-# successful poll (the interval is 15 s, ADR-0052) or hit a db_error. Runs on
-# every exit once the collector has been touched, so a run that dies halfway
-# is checked too. A gap can also be MTS being down; the output says which
-# statuses it saw, so read it before blaming the job.
+# Did this run cost the collector any polls? Runs scripts/poll_check.sql on
+# poll_log from RUN_START to now, on every exit once the collector has been
+# touched, so a run that dies halfway is checked too. It fails the job only for
+# what the job can cause: a db_error, or the poller not trying (over 60 s after
+# a healthy poll, or past its 300 s backoff after a failed one). MTS being down,
+# with the poller still trying, is printed as a warning and does not fail the
+# run: on 2026-12-28 a run whose week loaded was failed by five minutes of
+# "All connection attempts failed" from MTS.
 check_polls() {
-  local out
-  out="$(remote_sql "
-with p as (
-  select started_at, status,
-         started_at - lag(started_at) over (order by started_at) as gap
-    from poll_log
-   where feed = 'vehicle_positions' and started_at >= '$RUN_START'
-     and status in ('ok', 'skipped_unchanged'))
-select coalesce(extract(epoch from max(gap))::int, -1),
-       (select count(*) from poll_log where started_at >= '$RUN_START'),
-       (select count(*) from poll_log where started_at >= '$RUN_START'
-          and status not in ('ok', 'skipped_unchanged')),
-       (select count(*) from poll_log where started_at >= '$RUN_START'
-          and status = 'db_error'),
-       extract(epoch from now() - coalesce(max(started_at), '$RUN_START'))::int
-  from p;")" || { echo "error: could not read poll_log after the run" >&2; return 1; }
-  local max_gap polls failed db_errors since_last
-  IFS='|' read -r max_gap polls failed db_errors since_last <<<"$out"
-  echo "==> collector during this run: $polls polls, $failed not ok ($db_errors db_error), longest gap ${max_gap}s, last good poll ${since_last}s ago"
-  if (( max_gap > 60 || since_last > 60 || db_errors > 0 )); then
-    echo "error: the collector missed polls while this job ran. Check poll_log from $RUN_START." >&2
+  local out sql
+  sql="$(sed "s/RUN_START/$RUN_START/g" "$(dirname "$0")/poll_check.sql")"
+  out="$(remote_sql "$sql")" || { echo "error: could not read poll_log after the run" >&2; return 1; }
+  local healthy_gap error_gap success_gap polls failed db_errors since_last last_healthy
+  IFS='|' read -r healthy_gap error_gap success_gap polls failed db_errors since_last last_healthy <<<"$out"
+  echo "==> collector during this run: $polls polls, $failed not ok ($db_errors db_error), longest gap without a good poll ${success_gap}s, last attempt ${since_last}s ago"
+  local stalled=0 limit=60
+  [[ "$last_healthy" == t ]] || limit=360
+  if (( healthy_gap > 60 || error_gap > 360 || since_last > limit || db_errors > 0 )); then
+    stalled=1
+  fi
+  if (( stalled )); then
+    echo "error: the collector missed polls while this job ran (longest wait after a good poll ${healthy_gap}s, after a failed one ${error_gap}s). Check poll_log from $RUN_START." >&2
     return 1
+  fi
+  if (( success_gap > 60 )); then
+    echo "warning: MTS's feed failed for up to ${success_gap}s during this run ($failed failed polls, none ours); the poller kept trying, so the run is not failed."
   fi
 }
 
