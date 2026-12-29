@@ -187,11 +187,14 @@ export interface paths {
         };
         /**
          * Stop Upcoming
-         * @description Live arrivals at a stop, with MTS's estimate and our corrected one.
+         * @description Live arrivals at a stop, with MTS's estimate and ours.
          *
-         *     The correction is the bias measured for this stop and route in Phase 4.
-         *     It is a statistical correction, not live model inference, and the response
-         *     carries the basis and sample size so the client can say which.
+         *     Ours is the live GPS model's prediction (ADR-0069) when the live job has
+         *     written one in the last LIVE_PREDICTION_SECONDS. Otherwise it is MTS's
+         *     prediction less the bias measured for this stop and route in Phase 4, a
+         *     statistical correction, not a model. `our_basis` says which, and the
+         *     correction fields are filled either way so the evidence can be shown.
+         *     No model runs in a request: the live job's rows are read as they are.
          */
         get: operations["stop_upcoming_api_stops__stop_id__upcoming_get"];
         put?: never;
@@ -806,7 +809,7 @@ export interface components {
         };
         /**
          * UpcomingArrival
-         * @description One service due at a stop, with MTS's estimate and our corrected one.
+         * @description One service due at a stop, with MTS's estimate and ours.
          */
         UpcomingArrival: {
             /** Trip Id */
@@ -839,6 +842,10 @@ export interface components {
             correction_basis: string;
             /** Correction Sample */
             correction_sample: number | null;
+            /** Our Arrival */
+            our_arrival: string | null;
+            /** Our Basis */
+            our_basis: string | null;
         };
         /** ValidationError */
         ValidationError: {
