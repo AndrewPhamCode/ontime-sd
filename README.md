@@ -53,7 +53,9 @@ meaning it to.
 - **Only what had been received.** A stop arrival counts as known only once the
   collector would have had the ping that confirms it, not when the bus stamped that
   ping ([ADR-0078](DESIGN.md)). Skipping this made the model look up to 7 seconds
-  better than a live system could be.
+  better than a live system could be. The GPS model goes further: a ping counts
+  from when the collector received it, or from its own timestamp if that is later,
+  because 2% of pings are stamped after they arrive.
 - **Trained only on the past.** Each test week's model is trained on days before it,
   and the segment travel-time statistics it uses carry a `fit_through_date` that is
   checked against the test window in code, not by convention
@@ -72,27 +74,37 @@ meaning it to.
   way yet. All eight weekly runs since October beat MTS on their own metrics, but
   those runs averaged each side over its own rows, so they are not quoted here.
 
-### What the live site shows today
+### What the live site shows
 
-**Not this model.** A stop's upcoming arrivals on the site are MTS's live
-prediction, shifted by the bias measured for that stop and route. Scored the same
-way, that correction is better than raw MTS at 5 to 20 minutes but worse at one
-minute. The model beats it at 1, 5 and 20 minutes and loses at 10 by 1.3 seconds:
+**Today, a correction; from the first weekly GPS model, the model.** A stop's
+arrivals have shown MTS's live prediction shifted by the bias measured for that
+stop and route. The rule, set before anything was measured, was to serve a model
+live only if it beats that at every horizon. The model above does not (it loses at
+10 minutes by 1.3 s). A second model, predicting from the bus's newest GPS ping
+instead of the last stop it confirmed, does, on the same rows
+([ADR-0069](DESIGN.md)):
 
-| Prediction made | MTS raw | What the site shows | Ours |
-| --- | --- | --- | --- |
-| 1 minute out | 49.8 | 62.0 | **38.9** |
-| 5 minutes out | 78.1 | 72.2 | **64.6** |
-| 10 minutes out | 97.5 | **82.3** | 83.5 |
-| 20 minutes out | 127.5 | 116.9 | **110.2** |
+| Prediction made | MTS raw | What the site shows | Model above | **GPS model** | Arrivals |
+| --- | --- | --- | --- | --- | --- |
+| 1 minute out | 49.8 | 62.0 | 38.9 | **30.0** | 944,858 |
+| 5 minutes out | 78.1 | 72.2 | 64.7 | **54.7** | 928,610 |
+| 10 minutes out | 97.5 | 82.3 | 83.7 | **74.6** | 898,314 |
+| 20 minutes out | 127.5 | 116.9 | 110.5 | **102.9** | 782,550 |
 
-The site's bias here is built only from weeks before each test week, as the live
-site would have had it. It is worse at one minute because it applies the bias
-measured at ten minutes to every arrival, which is also why it is hardest to beat
-there. The rule set before this was measured was to serve the model live only if it
-beats the site at every horizon, so this model is not served. A model that starts
-from the newest GPS ping instead of the last confirmed stop is being tested for it
-([ADR-0069](DESIGN.md)).
+It wins in each of the two weeks on its own. This is the serving test, not a new
+headline: the MTS column here has not had the headline's post-processing.
+
+The site's bias is built only from weeks before each test week, as the live site
+would have had it. It is worse at one minute because it applies the bias measured
+at ten minutes to every arrival.
+
+**How it is served** ([ADR-0079](DESIGN.md)). The weekly run trains the GPS model
+and publishes it only if it beats MTS on the week it has never seen. A capped job
+on the collector predicts every stop ahead of every running bus every 30 seconds,
+and the API reads those rows; it never runs the model in a request. Each arrival is
+labelled **live model** or **MTS, corrected**, and falls back to the correction
+when the model's row is over 90 seconds old. **Live accuracy is not measured yet**:
+the numbers above are from recorded data.
 
 ## How it got here
 
@@ -146,7 +158,11 @@ it says so.
                       |        no CORS)
                       v
  GitHub Actions runner (16 GB, free): restore, train LightGBM, score the
- week, save the model to a versioned S3 bucket, send the scores back
+ week, save the model to a versioned S3 bucket, send the scores back;
+ then train the GPS model, and publish it if it beats MTS on that week
+
+ On the collector, every 30 s: the live GPS job reads the newest pings,
+ predicts every stop ahead of each bus, and rewrites live_predictions
 ```
 
 - **Arrivals are inferred, not reported.** The feed has GPS pings, not "arrived at
@@ -183,6 +199,13 @@ alternatives rejected, and what breaks at scale.
   scanned 8 GB and was cancelled at the 30 second timeout every time. It now
   lives in small tables rebuilt nightly ([ADR-0054](DESIGN.md),
   [ADR-0065](DESIGN.md)).
+- **Serve next to the data, capped so it can only hurt itself.** The live job runs
+  on the collector under 400 MB, low CPU and IO priority, one thread, and is the
+  first thing the kernel kills if memory runs out. Its features come from the same
+  code as training, and a parity test showed them identical
+  ([ADR-0079](DESIGN.md)).
+- **"Model" means the model.** The site labels each estimate by where it came
+  from, and a bias correction is never called a model.
 - **A saved model is more than its weights.** It is saved with the segment
   statistics and route codes its features were built from, and refuses to load if
   any file disagrees with its manifest, because loading it with different ones would
@@ -195,9 +218,10 @@ alternatives rejected, and what breaks at scale.
 | Realtime collector | Running on EC2, every 15 s |
 | Static GTFS loader | Running, weekly |
 | Arrival inference and MTS scoring | Running, nightly |
-| Model | Trained and scored per week; weekly retraining on GitHub Actions, first runs in progress |
-| API and map | Live, with accuracy pages and Drive replays of real trips |
-| Model served live on the site | Not yet: models are now saved, the API does not load one |
+| Model | Trained and scored per week on GitHub Actions, scores loaded through Dec 20 |
+| API and map | Live, with accuracy pages, Drive replays of real trips, and Ride along on a running bus |
+| GPS model served live | Built and deployed; serving starts with the first weekly GPS model |
+| Live accuracy of the served model | Not measured yet |
 
 ## Known limitations
 
@@ -206,10 +230,13 @@ alternatives rejected, and what breaks at scale.
 - **The truth has error too.** Arrivals are interpolated between GPS pings 15 to 30
   seconds apart, so no predictor can reach zero, and some of the remaining error at
   one minute is the label, not the prediction.
-- **The model sees the last stop the bus reached, not where it is now.** That
-  "anchor" is a median of 150 seconds old when a prediction is made. Adding the live
-  GPS position is the largest remaining improvement.
-- **The site does not serve the model yet**, as above.
+- **The headline model sees the last stop the bus reached, not where it is now.**
+  That "anchor" is a median of 150 seconds old when a prediction is made. The GPS
+  model fixes this and is the one served, but its numbers have not replaced the
+  headline, which has stricter post-processing on the MTS side.
+- **Live accuracy is unmeasured.** The live job keeps only the newest prediction
+  per stop, so it cannot yet be scored the way the backtest is. That needs a
+  sampled history of live predictions, next on the list.
 - **One box.** If the instance dies, collection stops until it is rebuilt. The data
   lives on a separate volume with daily snapshots.
 - **The weekly schedule depends on repository activity.** GitHub pauses scheduled
@@ -242,7 +269,7 @@ failures (HTTP 500s, slow responses, truncated protobuf, frozen timestamps).
 
 ## What has been verified
 
-- **559 tests**, run against a real Postgres in CI rather than mocks, because what
+- **634 Python and 158 web tests**, the Python ones run against a real Postgres in CI rather than mocks, because what
   matters is `ON CONFLICT` behaviour, composite keys and `timestamptz` handling.
 - **The schedule loads exactly**: 1,623,412 rows in 16.6 seconds, every table
   matching the raw files.
@@ -254,6 +281,12 @@ failures (HTTP 500s, slow responses, truncated protobuf, frozen timestamps).
 - **A saved model predicts bit for bit what it did before saving**, and refuses to
   load with a changed file or a different feature list (tests in
   `tests/test_model_artifact.py`).
+- **Live features equal training features.** Replaying Dec 2 through the live job
+  and the training code, 334,584 predictions matched exactly wherever both started
+  from the same ping. The test first found pings stamped after they were received,
+  which would have let training see the future; both paths now use the later time.
+- **The live job fits beside the poller**: the busiest weekday pass loads in about
+  1.6 s and predicts in 0.35 s on one core, in under 200 MB.
 
 ## Stack
 
