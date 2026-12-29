@@ -603,6 +603,21 @@ body,
   font-weight: 400;
 }
 
+/* Names what "ours" is, so a correction is never read as the model. */
+.arrival-detail .basis-tag {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  opacity: 0.85;
+}
+
+.arrival-detail .ours.corrected .basis-tag {
+  border-style: dashed;
+}
+
 .ride {
   display: inline-block;
   margin-top: 8px;

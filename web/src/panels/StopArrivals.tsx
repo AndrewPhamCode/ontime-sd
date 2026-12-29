@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
 import { api, type StopUpcoming } from '../api/client';
 import {
-  correctionIsMeaningful,
+  BASIS_LABEL,
   explainCorrection,
   formatArrivalClock,
   formatWait,
   isTrolley,
+  ourEstimate,
 } from '../lib/eta';
 import { useSettings } from '../settings/SettingsContext';
 import { useParams } from '../settings/useParams';
@@ -14,9 +15,10 @@ import type { Ride } from '../views/LiveDrive';
 
 /** Live arrivals at a stop: what MTS says, and what we think it really means.
  *
- *  The corrected figure is MTS's prediction adjusted by the bias measured for this
- *  stop and route. It is a statistical correction, not live model inference, and
- *  the panel says so rather than implying a model is running.
+ *  Ours is one of two things, and each arrival is labelled with which:
+ *  - the live model, predicting from the bus's newest GPS position (ADR-0069);
+ *  - MTS's prediction adjusted by the bias measured for this stop and route, a
+ *    statistical correction that the panel never calls a model.
  */
 export function StopArrivals({
   stopId,
@@ -79,8 +81,9 @@ export function StopArrivals({
       <div className="sheet-empty">
         <h2>Pick a stop</h2>
         <p>
-          Tap a pin to see what is coming. We show the official MTS estimate and our own,
-          corrected using how wrong MTS has actually been at that stop.
+          Tap a pin to see what is coming. We show the official MTS estimate and our own:
+          from our model where it is running on the bus, otherwise MTS's corrected by how
+          wrong it has actually been at that stop.
         </p>
       </div>
     );
@@ -92,6 +95,7 @@ export function StopArrivals({
 
   const now = new Date();
   void tick;
+  const anyModel = data.arrivals.some((arrival) => ourEstimate(arrival)?.basis === 'gps');
 
   return (
     <div className="sheet-body">
@@ -121,16 +125,15 @@ export function StopArrivals({
       ) : (
         <ul className="arrivals">
           {data.arrivals.map((arrival) => {
-            const corrected =
-              arrival.corrected_arrival &&
-              correctionIsMeaningful(arrival.correction_seconds)
-                ? arrival.corrected_arrival
-                : null;
-            const why = explainCorrection(
-              arrival.correction_seconds,
-              arrival.correction_basis,
-              arrival.correction_sample,
-            );
+            const ours = ourEstimate(arrival);
+            const why =
+              ours?.basis === 'gps'
+                ? "From this bus's latest GPS position, updated every 30 s"
+                : explainCorrection(
+                    arrival.correction_seconds,
+                    arrival.correction_basis,
+                    arrival.correction_sample,
+                  );
             return (
               <li key={`${arrival.trip_id}-${arrival.stop_sequence}`}>
                 <div className="arrival-top">
@@ -143,7 +146,7 @@ export function StopArrivals({
                     {arrival.headsign ?? 'Destination unknown'}
                   </span>
                   <span className="eta-main">
-                    {formatWait(corrected ?? arrival.mts_arrival, now)}
+                    {formatWait(ours?.time ?? arrival.mts_arrival, now)}
                   </span>
                 </div>
                 <div className="arrival-detail">
@@ -154,16 +157,21 @@ export function StopArrivals({
                       ({formatArrivalClock(arrival.mts_arrival, !settings.clock24)})
                     </span>
                   </span>
-                  {corrected ? (
-                    <span className="ours">
-                      ours {formatWait(corrected, now)}
+                  {ours ? (
+                    <span className={`ours ${ours.basis}`}>
+                      ours {formatWait(ours.time, now)}
                       <span className="clock">
                         {' '}
-                        ({formatArrivalClock(corrected, !settings.clock24)})
+                        ({formatArrivalClock(ours.time, !settings.clock24)})
                       </span>
+                      <span className="basis-tag">{BASIS_LABEL[ours.basis]}</span>
                     </span>
+                  ) : arrival.our_basis === 'corrected' ? (
+                    <span className="ours muted">ours matches MTS here</span>
                   ) : (
-                    <span className="ours muted">no correction, not enough history</span>
+                    <span className="ours muted">
+                      no estimate of ours, not enough history
+                    </span>
                   )}
                 </div>
                 <button
@@ -189,8 +197,9 @@ export function StopArrivals({
       )}
 
       <p className="sheet-foot">
-        Our estimate adjusts the live MTS prediction by the error we have measured at this
-        stop. It is a statistical correction from recorded history, not a live model.
+        {anyModel
+          ? "Times marked live model come from our model, run on each bus's latest GPS position. Times marked MTS, corrected are MTS's prediction moved by the error we have measured at this stop: a correction from recorded history, not a model."
+          : 'Our estimate adjusts the live MTS prediction by the error we have measured at this stop. It is a statistical correction from recorded history, not a live model.'}
       </p>
     </div>
   );
