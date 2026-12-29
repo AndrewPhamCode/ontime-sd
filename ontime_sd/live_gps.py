@@ -59,8 +59,11 @@ MAX_ORIGIN_AGE_SECONDS = 300
 # Rows of trips that stopped being refreshed are deleted after this.
 KEEP_STALE_SECONDS = 900
 MODEL_CHECK_SECONDS = 3600
-# A model older than this is not served (the weekly run has stopped).
-MAX_MODEL_AGE_DAYS = 14
+# A model older than this is not served (the weekly run has stopped). The weekly
+# run trains through the Sunday before the week it scores, and lands the Tuesday
+# after that week: 9 days old on arrival, 16 when the next one replaces it. 21
+# leaves one missed week of slack before the job goes quiet.
+MAX_MODEL_AGE_DAYS = 21
 LATEST_KEY = "models/gps/latest.json"
 
 _ACTIVE_SQL = """
