@@ -405,6 +405,49 @@ class RouteShape(BaseModel):
     points: list[ShapePoint]
 
 
+# --- live ride ---------------------------------------------------------------
+#
+# One trip that is still running. It reads what the collector and the live GPS
+# job already stored, so no model runs inside a request (ADR-0065).
+
+# How old a ping may be and still count as following the bus.
+LIVE_POSITION_MINUTES = 15
+# The live job rewrites its rows every 30 s; older than this it has stopped.
+LIVE_PREDICTION_SECONDS = 90
+
+
+class LiveStop(BaseModel):
+    stop_sequence: int
+    stop_id: str
+    stop_name: str | None
+    lat: float
+    lon: float
+    mts_arrival: datetime | None
+    our_arrival: datetime | None
+    # gps (the live model), corrected (MTS less the measured bias), or null.
+    our_basis: str | None
+
+
+class LivePing(BaseModel):
+    ts: datetime
+    lat: float
+    lon: float
+
+
+class LiveTrip(BaseModel):
+    trip_id: str
+    start_date: date | None
+    route_id: str | None
+    route_short_name: str | None
+    route_type: int | None
+    headsign: str | None
+    shape: list[ShapePoint]
+    stops: list[LiveStop]
+    # Empty when the collector has no recent position for this trip.
+    pings: list[LivePing]
+    as_of: datetime
+
+
 # --- drive mode replay -------------------------------------------------------
 #
 # A replay is one finished trip, read back from what the collector stored. It
@@ -1714,6 +1757,162 @@ def create_app(
             max_age_minutes,
         )
         return [Vehicle(**dict(row)) for row in rows]
+
+    @app.get("/api/live/trips/{trip_id}", response_model=LiveTrip)
+    async def live_trip(trip_id: str) -> LiveTrip:
+        """A running trip: where its bus has been, and when each stop is expected."""
+        now = datetime.now(tz=UTC)
+        today = now.astimezone(SERVICE_TZ).date()
+        # A trip that runs past midnight still belongs to yesterday's service day.
+        days = [today - timedelta(days=1), today]
+
+        head = await db().fetchrow(
+            """
+            select t.feed_version, t.route_id, t.shape_id, t.trip_headsign as headsign,
+                   r.route_short_name, r.route_type
+            from trips t
+            join feed_versions f on f.feed_version = t.feed_version
+            left join routes r on r.feed_version = t.feed_version
+                              and r.route_id = t.route_id
+            where t.trip_id = $1 and f.loaded_at is not null
+            order by f.loaded_at desc
+            limit 1
+            """,
+            trip_id,
+        )
+        if head is None:
+            raise HTTPException(404, f"unknown trip {trip_id}")
+
+        newest = await db().fetchrow(
+            """
+            select start_date, vehicle_id from vehicle_positions
+            where start_date = any($1::date[]) and trip_id = $2
+              and ts > $3 and lat is not null and lon is not null
+            order by ts desc
+            limit 1
+            """,
+            days,
+            trip_id,
+            now - timedelta(minutes=LIVE_POSITION_MINUTES),
+        )
+        ping_rows: list[asyncpg.Record] = []
+        if newest is not None:
+            start_date = newest["start_date"]
+            # One vehicle only: a swapped bus would draw a jump across town.
+            ping_rows = await db().fetch(
+                """
+                select ts, lat::float8 as lat, lon::float8 as lon
+                from vehicle_positions
+                where start_date = $1 and trip_id = $2 and vehicle_id = $3
+                  and lat is not null and lon is not null
+                order by ts
+                """,
+                start_date,
+                trip_id,
+                newest["vehicle_id"],
+            )
+        else:
+            # Not on the road yet. MTS may still have predicted it.
+            start_date = await db().fetchval(
+                """
+                select start_date from predictions
+                where start_date = any($1::date[]) and trip_id = $2
+                order by observed_at desc
+                limit 1
+                """,
+                days,
+                trip_id,
+            )
+
+        stop_rows = await db().fetch(
+            """
+            select st.stop_sequence, st.stop_id, s.stop_name,
+                   s.stop_lat::float8 as lat, s.stop_lon::float8 as lon,
+                   m.arrival_time as mts_arrival, l.predicted_arrival as gps_arrival
+            from stop_times st
+            join stops s on s.feed_version = st.feed_version and s.stop_id = st.stop_id
+            left join lateral (
+                select p.arrival_time from predictions p
+                where p.start_date = $3 and p.trip_id = st.trip_id
+                  and p.stop_sequence = st.stop_sequence and p.arrival_time is not null
+                order by p.observed_at desc
+                limit 1
+            ) m on true
+            left join live_predictions l
+                   on l.start_date = $3 and l.trip_id = st.trip_id
+                  and l.stop_sequence = st.stop_sequence and l.predicted_at > $4
+            where st.feed_version = $1 and st.trip_id = $2
+            order by st.stop_sequence
+            """,
+            head["feed_version"],
+            trip_id,
+            start_date,
+            now - timedelta(seconds=LIVE_PREDICTION_SECONDS),
+        )
+        shape_rows = await db().fetch(
+            """
+            select shape_pt_lat::float8 as lat, shape_pt_lon::float8 as lon
+            from shapes
+            where feed_version = $1 and shape_id = $2
+            order by shape_pt_sequence
+            """,
+            head["feed_version"],
+            head["shape_id"],
+        )
+
+        bias = await cache.get(
+            f"bias:{BIAS_HORIZON_MINUTES}:{TIGHT_LABEL_SECONDS}",
+            lambda: _load_bias(BIAS_HORIZON_MINUTES, TIGHT_LABEL_SECONDS),
+        )
+        route_id = head["route_id"]
+        single = bias["route"].get(route_id)
+
+        def ours(row: asyncpg.Record) -> tuple[datetime | None, str | None]:
+            if row["gps_arrival"] is not None:
+                return row["gps_arrival"], "gps"
+            if row["mts_arrival"] is None:
+                return None, None
+            pair = bias["stop_route"].get((row["stop_id"], route_id))
+            chosen, _, _ = choose_bias(
+                pair[0] if pair else None,
+                pair[1] if pair else None,
+                single[0] if single else None,
+                single[1] if single else None,
+                min_stop_route=MIN_STOP_ROUTE_SAMPLE,
+                min_route=MIN_STOP_ROUTE_SAMPLE * 3,
+            )
+            if chosen is None:
+                return None, None
+            return row["mts_arrival"] - timedelta(seconds=chosen), "corrected"
+
+        stops = []
+        for row in stop_rows:
+            our_arrival, basis = ours(row)
+            stops.append(
+                LiveStop(
+                    stop_sequence=row["stop_sequence"],
+                    stop_id=row["stop_id"],
+                    stop_name=row["stop_name"],
+                    lat=row["lat"],
+                    lon=row["lon"],
+                    mts_arrival=row["mts_arrival"],
+                    our_arrival=our_arrival,
+                    our_basis=basis,
+                )
+            )
+
+        return LiveTrip(
+            trip_id=trip_id,
+            start_date=start_date,
+            route_id=route_id,
+            route_short_name=head["route_short_name"],
+            route_type=head["route_type"],
+            headsign=head["headsign"],
+            shape=[ShapePoint(**dict(row)) for row in shape_rows],
+            stops=stops,
+            pings=[LivePing(**dict(row)) for row in ping_rows],
+            as_of=now,
+        )
 
     @app.get("/api/routes/{route_id}/shape", response_model=RouteShape)
     async def route_shape(route_id: str) -> RouteShape:

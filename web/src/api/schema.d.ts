@@ -242,6 +242,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/live/trips/{trip_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Live Trip
+         * @description A running trip: where its bus has been, and when each stop is expected.
+         */
+        get: operations["live_trip_api_live_trips__trip_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/routes/{route_id}/shape": {
         parameters: {
             query?: never;
@@ -277,6 +297,15 @@ export interface paths {
          *     under TIGHT_LABEL_SECONDS, the same filter the headline uses. A replay of a
          *     trip with interpolated guesses would show the viewer an arrival time we do
          *     not trust.
+         *
+         *     It also has to be a good demo of the metric: it ran in daylight service
+         *     hours, and at least 70% of its stops have both an MTS and an LGBM prediction
+         *     made 5 minutes out, so the replay can show the two against what happened.
+         *
+         *     The list is spread across days. Taking simply the newest trips fills it
+         *     from the latest day alone, which hides that the model was scored over a
+         *     week, so each day contributes in turn (its newest trip, then its second
+         *     newest) until the limit, and the result is shown newest first.
          */
         get: operations["replay_trips_api_replay_trips_get"];
         put?: never;
@@ -372,6 +401,63 @@ export interface components {
             n: number;
             /** Pct */
             pct: number;
+        };
+        /** LivePing */
+        LivePing: {
+            /**
+             * Ts
+             * Format: date-time
+             */
+            ts: string;
+            /** Lat */
+            lat: number;
+            /** Lon */
+            lon: number;
+        };
+        /** LiveStop */
+        LiveStop: {
+            /** Stop Sequence */
+            stop_sequence: number;
+            /** Stop Id */
+            stop_id: string;
+            /** Stop Name */
+            stop_name: string | null;
+            /** Lat */
+            lat: number;
+            /** Lon */
+            lon: number;
+            /** Mts Arrival */
+            mts_arrival: string | null;
+            /** Our Arrival */
+            our_arrival: string | null;
+            /** Our Basis */
+            our_basis: string | null;
+        };
+        /** LiveTrip */
+        LiveTrip: {
+            /** Trip Id */
+            trip_id: string;
+            /** Start Date */
+            start_date: string | null;
+            /** Route Id */
+            route_id: string | null;
+            /** Route Short Name */
+            route_short_name: string | null;
+            /** Route Type */
+            route_type: number | null;
+            /** Headsign */
+            headsign: string | null;
+            /** Shape */
+            shape: components["schemas"]["ShapePoint"][];
+            /** Stops */
+            stops: components["schemas"]["LiveStop"][];
+            /** Pings */
+            pings: components["schemas"]["LivePing"][];
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
         };
         /** ModelRun */
         ModelRun: {
@@ -1222,6 +1308,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Vehicle"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    live_trip_api_live_trips__trip_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LiveTrip"];
                 };
             };
             /** @description Validation Error */
