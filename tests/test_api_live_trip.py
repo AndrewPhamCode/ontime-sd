@@ -175,3 +175,86 @@ async def test_a_bus_not_yet_on_the_road_has_stops_but_no_pings(
 
 async def test_an_unknown_trip_is_a_404(client: httpx.AsyncClient, seeded: datetime) -> None:
     assert (await client.get("/api/live/trips/nope")).status_code == 404
+
+
+# The stop panel (/api/stops/{id}/upcoming) takes ours from the same two places.
+
+
+async def _mts_at_stop(pool: asyncpg.Pool, now: datetime, seq: int, arrival: datetime) -> None:
+    await pool.execute(
+        "insert into predictions (start_date, trip_id, stop_sequence, stop_id, route_id, "
+        "observed_at, arrival_time) values ($1, 'trip-1', $2, 'stop-B', 'route-9', $3, $4)",
+        now.astimezone(SERVICE_TZ).date(),
+        seq,
+        now - timedelta(seconds=20),
+        arrival,
+    )
+
+
+async def test_a_stop_shows_the_live_model_when_its_row_is_fresh(
+    client: httpx.AsyncClient, db_pool: asyncpg.Pool, seeded: datetime
+) -> None:
+    await db_pool.execute(
+        "insert into route_bias (horizon_minutes, max_ping_gap, route_id, n, bias) "
+        "values (10, 180, 'route-9', 1000, 30)"
+    )
+    later = seeded + timedelta(minutes=5)
+    await _mts_at_stop(db_pool, seeded, 2, later)
+    await _gps(db_pool, seeded, 2, later + timedelta(seconds=75), age_seconds=10)
+
+    arrival = (await client.get("/api/stops/stop-B/upcoming")).json()["arrivals"][0]
+
+    assert arrival["our_basis"] == "gps"
+    assert datetime.fromisoformat(arrival["our_arrival"]) == later + timedelta(seconds=75)
+    # The correction is still reported, for the evidence line.
+    assert datetime.fromisoformat(arrival["corrected_arrival"]) == later - timedelta(seconds=30)
+
+
+async def test_a_stale_model_row_falls_back_to_the_correction(
+    client: httpx.AsyncClient, db_pool: asyncpg.Pool, seeded: datetime
+) -> None:
+    from ontime_sd.api import LIVE_PREDICTION_SECONDS
+
+    await db_pool.execute(
+        "insert into route_bias (horizon_minutes, max_ping_gap, route_id, n, bias) "
+        "values (10, 180, 'route-9', 1000, 30)"
+    )
+    later = seeded + timedelta(minutes=5)
+    await _mts_at_stop(db_pool, seeded, 2, later)
+    await _gps(db_pool, seeded, 2, later, age_seconds=LIVE_PREDICTION_SECONDS + 5)
+
+    arrival = (await client.get("/api/stops/stop-B/upcoming")).json()["arrivals"][0]
+
+    assert arrival["our_basis"] == "corrected"
+    assert datetime.fromisoformat(arrival["our_arrival"]) == later - timedelta(seconds=30)
+
+
+async def test_a_stop_with_no_model_and_no_history_claims_nothing(
+    client: httpx.AsyncClient, db_pool: asyncpg.Pool, seeded: datetime
+) -> None:
+    later = seeded + timedelta(minutes=5)
+    await _mts_at_stop(db_pool, seeded, 2, later)
+
+    arrival = (await client.get("/api/stops/stop-B/upcoming")).json()["arrivals"][0]
+
+    assert arrival["our_basis"] is None and arrival["our_arrival"] is None
+    assert datetime.fromisoformat(arrival["mts_arrival"]) == later
+
+
+async def test_a_model_row_from_another_service_day_is_not_used(
+    client: httpx.AsyncClient, db_pool: asyncpg.Pool, seeded: datetime
+) -> None:
+    later = seeded + timedelta(minutes=5)
+    await _mts_at_stop(db_pool, seeded, 2, later)
+    await db_pool.execute(
+        "insert into live_predictions (start_date, trip_id, stop_sequence, stop_id, "
+        "predicted_arrival, origin_ts, origin_received_at, predicted_at, model_sha256) "
+        "values ($1, 'trip-1', 2, 'stop-B', $2, $3, $3, $3, 'sha')",
+        seeded.astimezone(SERVICE_TZ).date() - timedelta(days=1),
+        later,
+        seeded,
+    )
+
+    arrival = (await client.get("/api/stops/stop-B/upcoming")).json()["arrivals"][0]
+
+    assert arrival["our_basis"] is None

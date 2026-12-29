@@ -310,7 +310,7 @@ class Vehicle(BaseModel):
 
 
 class UpcomingArrival(BaseModel):
-    """One service due at a stop, with MTS's estimate and our corrected one."""
+    """One service due at a stop, with MTS's estimate and ours."""
 
     trip_id: str
     route_id: str | None
@@ -328,6 +328,13 @@ class UpcomingArrival(BaseModel):
     # observations back it. Shown to the rider so a thin estimate is identifiable.
     correction_basis: str
     correction_sample: int | None
+
+    # The estimate to show as ours, and what it is: gps (the live model, from the
+    # bus's newest ping, under LIVE_PREDICTION_SECONDS old), corrected (MTS less
+    # the measured bias above), or null (neither: show MTS's alone). The client
+    # labels it from our_basis and never calls a corrected time a model.
+    our_arrival: datetime | None
+    our_basis: str | None
 
 
 class StopUpcoming(BaseModel):
@@ -1433,11 +1440,14 @@ def create_app(
             description="Arrivals required before a stop-and-route bias is used",
         ),
     ) -> StopUpcoming:
-        """Live arrivals at a stop, with MTS's estimate and our corrected one.
+        """Live arrivals at a stop, with MTS's estimate and ours.
 
-        The correction is the bias measured for this stop and route in Phase 4.
-        It is a statistical correction, not live model inference, and the response
-        carries the basis and sample size so the client can say which.
+        Ours is the live GPS model's prediction (ADR-0069) when the live job has
+        written one in the last LIVE_PREDICTION_SECONDS. Otherwise it is MTS's
+        prediction less the bias measured for this stop and route in Phase 4, a
+        statistical correction, not a model. `our_basis` says which, and the
+        correction fields are filled either way so the evidence can be shown.
+        No model runs in a request: the live job's rows are read as they are.
         """
         bias = await cache.get(
             f"bias:{horizon}:{TIGHT_LABEL_SECONDS}",
@@ -1457,7 +1467,8 @@ def create_app(
             select distinct on (p.trip_id, p.stop_sequence)
                    p.trip_id, p.stop_sequence, p.route_id,
                    p.arrival_time, p.observed_at,
-                   r.route_short_name, r.route_type, t.trip_headsign
+                   r.route_short_name, r.route_type, t.trip_headsign,
+                   l.predicted_arrival as gps_arrival
             from predictions p
             left join (
                 select distinct on (trip_id) trip_id, trip_headsign, route_id
@@ -1467,12 +1478,16 @@ def create_app(
                 select distinct on (route_id) route_id, route_short_name, route_type
                 from routes order by route_id, feed_version
             ) r on r.route_id = coalesce(p.route_id, t.route_id)
+            left join live_predictions l
+                   on l.start_date = p.start_date and l.trip_id = p.trip_id
+                  and l.stop_sequence = p.stop_sequence and l.predicted_at > $2
             where p.stop_id = $1
               and p.arrival_time is not null
               and p.arrival_time > now()
             order by p.trip_id, p.stop_sequence, p.observed_at desc
             """,
             stop_id,
+            datetime.now(tz=UTC) - timedelta(seconds=LIVE_PREDICTION_SECONDS),
         )
 
         arrivals: list[UpcomingArrival] = []
@@ -1495,6 +1510,12 @@ def create_app(
             corrected = (
                 row["arrival_time"] - timedelta(seconds=chosen) if chosen is not None else None
             )
+            if row["gps_arrival"] is not None:
+                our_arrival, our_basis = row["gps_arrival"], "gps"
+            elif corrected is not None:
+                our_arrival, our_basis = corrected, "corrected"
+            else:
+                our_arrival, our_basis = None, None
             arrivals.append(
                 UpcomingArrival(
                     trip_id=row["trip_id"],
@@ -1509,6 +1530,8 @@ def create_app(
                     correction_seconds=-chosen if chosen is not None else None,
                     correction_basis=basis,
                     correction_sample=sample,
+                    our_arrival=our_arrival,
+                    our_basis=our_basis,
                 )
             )
 

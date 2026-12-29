@@ -10,6 +10,7 @@ import {
   headingBetween,
   isTrolley,
   minutesUntil,
+  ourEstimate,
 } from './eta';
 
 const NOW = new Date('2026-10-02T20:00:00Z');
@@ -101,5 +102,33 @@ describe('heading, derived because the feed sends none', () => {
   it('has no opinion when the vehicle has not moved', () => {
     // Otherwise a stationary bus would spin on GPS jitter.
     expect(headingBetween([-117.2, 32.8], [-117.2, 32.8])).toBeNull();
+  });
+});
+
+describe('our estimate', () => {
+  const at = '2026-12-29T18:00:00Z';
+
+  it('is the live model whenever the server sent one', () => {
+    expect(
+      ourEstimate({ our_arrival: at, our_basis: 'gps', correction_seconds: 5 }),
+    ).toEqual({
+      time: at,
+      basis: 'gps',
+    });
+  });
+
+  it('is a correction only when the correction matters', () => {
+    expect(
+      ourEstimate({ our_arrival: at, our_basis: 'corrected', correction_seconds: -45 }),
+    ).toEqual({ time: at, basis: 'corrected' });
+    expect(
+      ourEstimate({ our_arrival: at, our_basis: 'corrected', correction_seconds: 10 }),
+    ).toBeNull();
+  });
+
+  it('is nothing when the server has neither', () => {
+    expect(
+      ourEstimate({ our_arrival: null, our_basis: null, correction_seconds: null }),
+    ).toBeNull();
   });
 });

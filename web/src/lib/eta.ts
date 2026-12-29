@@ -76,6 +76,38 @@ export function correctionIsMeaningful(
   );
 }
 
+export type OurBasis = 'gps' | 'corrected';
+
+/** What each kind of estimate is called on screen. "Model" only ever names the
+ *  live model: a corrected time is MTS's own prediction moved by a measured
+ *  average, and calling it a model would claim inference that is not running. */
+export const BASIS_LABEL: Record<OurBasis, string> = {
+  gps: 'live model',
+  corrected: 'MTS, corrected',
+};
+
+/** The estimate to show as ours, or null to show MTS's alone.
+ *
+ *  The live model's time is always shown when the server sent one. A corrected
+ *  time is shown only when the correction is big enough to matter, so a 10 s
+ *  nudge is not presented as a different answer.
+ */
+export function ourEstimate(arrival: {
+  our_arrival: string | null;
+  our_basis: string | null;
+  correction_seconds: number | null;
+}): { time: string; basis: OurBasis } | null {
+  if (arrival.our_arrival == null) return null;
+  if (arrival.our_basis === 'gps') return { time: arrival.our_arrival, basis: 'gps' };
+  if (
+    arrival.our_basis === 'corrected' &&
+    correctionIsMeaningful(arrival.correction_seconds)
+  ) {
+    return { time: arrival.our_arrival, basis: 'corrected' };
+  }
+  return null;
+}
+
 /** Trolley lines are drawn differently from buses. GTFS route_type 0 is a tram or
  *  light rail, 3 is a bus. */
 export function isTrolley(routeType: number | null | undefined): boolean {
