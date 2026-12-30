@@ -519,8 +519,8 @@ class ReplayTrip(BaseModel):
 # estimate later, which is the direction a rider needs.
 #
 # This is a bias correction derived from batch statistics, NOT live model
-# inference. Phase 5's model is at parity on mean absolute error, and the app says
-# so rather than implying a live model.
+# inference. Where a live model row is fresh it is served instead (ADR-0079), and
+# the app labels which of the two each estimate is.
 
 # The horizon the bias is measured at. Ten minutes is the middle of the range and
 # the lead time a rider actually plans around.
@@ -875,21 +875,38 @@ def create_app(
     async def _load_quality() -> DataQuality:
         coverage = await db().fetch(
             """
-            with s as (
-              select started_at::date as day, started_at,
-                     extract(epoch from started_at
-                             - lag(started_at) over (order by started_at)) as gap
+            with p as (
+              select started_at as at,
+                     lag(started_at) over (order by started_at) as prev
               from poll_log
               where status in ('ok', 'skipped_unchanged')
-                and feed = 'vehicle_positions')
+                and feed = 'vehicle_positions'),
+            days as (
+              -- Every day from the first poll to the last, so a day with no polls
+              -- at all shows as lost instead of disappearing.
+              select d::date as day,
+                     greatest(d::date::timestamptz, lo) as opens,
+                     least((d::date + 1)::timestamptz, hi) as closes
+              from (select min(at) as lo, max(at) as hi from p) span,
+                   generate_series(lo::date, hi::date, interval '1 day') d),
+            lost as (
+              -- A gap that crosses midnight is split between the days it covers.
+              -- Charging all of it to the day it ended gave negative coverage.
+              select day,
+                     sum(extract(epoch from least(at, closes) - greatest(prev, opens)))
+                       as seconds
+              from days join p on p.prev < closes and p.at > opens
+              where p.at - p.prev > interval '120 seconds'
+              group by day),
+            polls as (select at::date as day, count(*) as n from p group by 1)
             select day,
-                   count(*)                                           as successful_polls,
-                   (coalesce(sum(gap) filter (where gap > 120), 0) / 3600.0)::float8
-                                                                      as hours_lost,
-                   (100.0 * (1 - coalesce(sum(gap) filter (where gap > 120), 0)
-                    / nullif(extract(epoch from max(started_at) - min(started_at)), 0)))::float8
+                   coalesce(n, 0)                                     as successful_polls,
+                   (coalesce(seconds, 0) / 3600.0)::float8            as hours_lost,
+                   (100.0 * (1 - coalesce(seconds, 0)
+                    / nullif(extract(epoch from closes - opens), 0)))::float8
                                                                       as coverage_pct
-            from s group by day order by day
+            from days left join lost using (day) left join polls using (day)
+            order by day
             """
         )
         bands = await db().fetch(
@@ -1283,15 +1300,12 @@ def create_app(
         return data.model_copy(
             update={
                 "caveats": [
-                    "Collection runs on a laptop, so sleep produces gaps. "
-                    "Coverage per day is shown rather than assumed.",
+                    "A collector on AWS polls every 15 seconds. It ran on a laptop "
+                    "at first, so the earliest days have gaps.",
                     "Arrival times are inferred from GPS by interpolation, so a wide "
                     "ping gap means a weaker label. The headline currently excludes "
                     f"arrivals with gaps over {max_ping_gap // 60} min "
                     f"{max_ping_gap % 60}s.",
-                    "The model is at parity with MTS, not ahead. Differences of a few "
-                    "percent on this much data are inside the noise.",
-                    "No weekend data yet: collection began on a Monday.",
                 ]
             }
         )

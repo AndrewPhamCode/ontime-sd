@@ -17,8 +17,8 @@ const STATUS_ICON = { good: '●', warning: '▲', critical: '■', unknown: '�
 
 /** The unflattering panel, shown rather than buried in a README.
  *
- *  Coverage is the share of the day the collector was actually running, and it is
- *  poor: the machine is a laptop that sleeps. Label quality is how much GPS
+ *  Coverage is the share of the day the collector was actually running, which was
+ *  poor while the collector was a laptop that slept. Label quality is how much GPS
  *  evidence sits behind each inferred arrival. Both bound what any number on this
  *  page can mean, so both are stated. */
 export function DataQuality() {
@@ -54,7 +54,7 @@ export function DataQuality() {
   return (
     <Card
       title="Data quality, stated rather than hidden"
-      note="Every figure above rests on these. Collection runs on a laptop, arrival times are inferred from GPS, and both facts limit what the metric can prove."
+      note="Every figure above rests on these. Gaps in collection and arrival times inferred from GPS both limit what the metric can prove."
       aside={
         <span className="pill">{formatCount(data.arrivals_total)} arrivals total</span>
       }
@@ -126,7 +126,7 @@ export function DataQuality() {
         ))}
         <li>
           Worst day lost {worstCoverage.toFixed(0)}% of its collection window, so the
-          per-hour breakdowns are thin in the hours the machine was asleep.
+          per-hour breakdowns are thin in the hours that were missed.
         </li>
       </ul>
     </Card>

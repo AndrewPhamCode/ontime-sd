@@ -14,8 +14,7 @@ import { useApi } from '../lib/useApi';
 import { Card, Empty, Failed, Pending } from './Card';
 
 /** The headline. Our model is shown beside MTS and both baselines in the same
- *  table, because the honest result is parity and a single figure would hide
- *  that. N appears on every row. */
+ *  table, so no single figure stands alone. N appears on every row. */
 export function Headline() {
   const params = useParams();
   const { data, error, loading } = useApi<HeadlineData>(
