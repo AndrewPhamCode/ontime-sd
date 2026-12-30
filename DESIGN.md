@@ -3767,7 +3767,7 @@ screen happened, and only the arrival time is a prediction."
 **Decision.** "How accurate is this?" is three dashboard pages (Overview, Routes,
 Model). The current screen is named by the URL hash. Figures come from the API,
 except the GPS model comparison and the changelog, which live in
-`web/src/data/backtest.ts`. The charts are hand-written SVG and CSS, and Recharts
+`web/src/content/backtest.ts`. The charts are hand-written SVG and CSS, and Recharts
 is removed.
 
 **Why.** A hash needs no rewrite rule on CloudFront. Two small charts did not
