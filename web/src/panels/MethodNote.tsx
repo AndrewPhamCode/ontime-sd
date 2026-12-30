@@ -36,8 +36,8 @@ export function MethodNote() {
         of a stop, so an arrival only becomes knowable once the later fix lands. Selecting
         the model's starting point on arrival time alone let it use a timestamp computed
         from GPS received after the cutoff. Requiring that interpolation window to close
-        before the cutoff removed the entire advantage, and the honest result is the parity
-        shown above.
+        before the cutoff removed the entire advantage. The lead shown above was earned
+        afterwards, with more data and a fix for buses waiting at their first stop.
       </p>
 
       <h3 style={{ fontSize: 14, margin: '18px 0 6px' }}>Provenance</h3>

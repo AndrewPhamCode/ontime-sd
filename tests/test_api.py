@@ -288,8 +288,8 @@ async def test_data_quality_always_states_its_caveats(
     body = (await client.get("/api/data-quality")).json()
 
     assert len(body["coverage"]) >= 1
-    assert any("laptop" in caveat for caveat in body["caveats"])
-    assert any("parity" in caveat for caveat in body["caveats"])
+    assert any("AWS" in caveat for caveat in body["caveats"])
+    assert any("interpolation" in caveat for caveat in body["caveats"])
 
 
 @pytest.mark.usefixtures("clean")
@@ -855,6 +855,32 @@ async def test_a_day_with_one_poll_does_not_crash_data_quality(
     # Reported as unmeasurable rather than invented as 100%.
     assert days[0]["coverage_pct"] is None
     assert days[0]["successful_polls"] == 1
+
+
+@pytest.mark.usefixtures("clean")
+async def test_a_gap_across_midnight_is_split_between_the_days(
+    client: httpx.AsyncClient, db_pool: asyncpg.Pool
+) -> None:
+    """Charging a whole gap to the day it ended gave days negative coverage."""
+    await _seed(db_pool)
+    first = datetime(2026, 10, 5, 12, tzinfo=UTC)
+    # One poll, silence for two and a half days, then one more.
+    for at in (first, first + timedelta(hours=60)):
+        await db_pool.execute(
+            """
+            insert into poll_log (feed, started_at, status, http_code, entity_count,
+                                  rows_written, duration_ms)
+            values ('vehicle_positions', $1, 'ok', 200, 10, 10, 50)
+            """,
+            at,
+        )
+
+    days = (await client.get("/api/data-quality")).json()["coverage"]
+
+    assert [d["day"] for d in days] == ["2026-10-05", "2026-10-06", "2026-10-07", "2026-10-08"]
+    assert [d["hours_lost"] for d in days] == [12.0, 24.0, 24.0, 0.0]
+    assert [d["coverage_pct"] for d in days][:3] == [0.0, 0.0, 0.0]
+    assert [d["successful_polls"] for d in days] == [1, 0, 0, 1]
 
 
 @pytest.mark.usefixtures("clean")

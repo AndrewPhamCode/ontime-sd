@@ -33,8 +33,9 @@ export function Analysis({ onOpenSettings }: { onOpenSettings: () => void }) {
             Every corrected estimate on the map comes from measuring MTS against what
             actually happened. This is that measurement: the agency's own predictions scored
             on {quality.data ? formatCount(quality.data.arrivals_total) : 'all'} arrivals
-            reconstructed from raw GPS, with a model beside them. The honest result is
-            parity, not a win.
+            reconstructed from raw GPS, with a model beside them. MTS is scored as published
+            here, without the correction the model gets for predictions that land in the
+            past, so the lead on this page is larger than a like-for-like one.
           </p>
           <p className="subtitle">
             Showing the {settings.horizon} minute horizon.{' '}
