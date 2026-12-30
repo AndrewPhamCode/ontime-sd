@@ -271,6 +271,10 @@ export function MapApp({
           {Icons.steering}
           Drive a trip
         </button>
+        <button className="drive-cta accuracy-cta" onClick={onShowEvidence}>
+          {Icons.chart}
+          Accuracy
+        </button>
         <MapMenu items={menu} modified={modified} />
         <div className="glass-group">
           <GlassButton

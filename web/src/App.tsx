@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react';
-import { Analysis } from './views/Analysis';
+import { Dashboard } from './views/dashboard/Dashboard';
 import { Drive } from './views/Drive';
 import { LiveDrive, type Ride } from './views/LiveDrive';
 import { MapApp } from './views/MapApp';
 import { SettingsProvider, useSettings } from './settings/SettingsContext';
 import { SettingsPanel } from './settings/SettingsPanel';
 import { isModified } from './settings/settings';
+import { hashFor, viewFromHash, type View } from './lib/view';
 
-type Tab = 'map' | 'drive' | 'analysis';
 type Theme = 'light' | 'dark';
 
 function useTheme(): [Theme, () => void] {
@@ -28,8 +28,19 @@ export function App() {
   );
 }
 
+/** The current screen lives in the URL hash, so back and shared links work. */
+function useView(): [View, (view: View) => void] {
+  const [view, setView] = useState<View>(() => viewFromHash(window.location.hash));
+  useEffect(() => {
+    const onChange = () => setView(viewFromHash(window.location.hash));
+    window.addEventListener('hashchange', onChange);
+    return () => window.removeEventListener('hashchange', onChange);
+  }, []);
+  return [view, (next) => (window.location.hash = hashFor(next))];
+}
+
 function Shell() {
-  const [tab, setTab] = useState<Tab>('map');
+  const [tab, setTab] = useView();
   const [theme, toggleTheme] = useTheme();
   const [ride, setRide] = useState<Ride | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -40,7 +51,7 @@ function Shell() {
 
   return (
     <div className="app">
-      {tab === 'map' ? null : (
+      {tab !== 'drive' ? null : (
         <nav className="appbar">
           <div className="brand">
             <span className="brand-mark" aria-hidden="true" />
@@ -70,11 +81,11 @@ function Shell() {
               </button>
               <button
                 role="tab"
-                aria-selected={tab === 'analysis'}
-                className={tab === 'analysis' ? 'tab active' : 'tab'}
-                onClick={() => setTab('analysis')}
+                aria-selected={false}
+                className="tab"
+                onClick={() => setTab('overview')}
               >
-                How accurate is this?
+                Accuracy
               </button>
             </div>
             <button className="toggle" onClick={toggleTheme}>
@@ -92,7 +103,7 @@ function Shell() {
         </nav>
       )}
 
-      {modified && tab !== 'map' ? (
+      {modified && tab === 'drive' ? (
         <div className="modified-banner">
           Settings have been changed from the project defaults, so these are not the figures
           the write-up quotes.{' '}
@@ -107,7 +118,7 @@ function Shell() {
         <MapApp
           theme={theme}
           onToggleTheme={toggleTheme}
-          onShowEvidence={() => setTab('analysis')}
+          onShowEvidence={() => setTab('overview')}
           onShowDrive={() => {
             setRide(null);
             setTab('drive');
@@ -126,9 +137,12 @@ function Shell() {
           <Drive day={theme === 'light'} />
         )
       ) : (
-        <div className="scroll-area">
-          <Analysis onOpenSettings={() => setSettingsOpen(true)} />
-        </div>
+        <Dashboard
+          page={tab}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onOpenSettings={() => setSettingsOpen(true)}
+        />
       )}
 
       {settingsOpen ? <SettingsPanel onClose={() => setSettingsOpen(false)} /> : null}
