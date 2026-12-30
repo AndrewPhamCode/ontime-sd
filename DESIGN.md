@@ -3760,25 +3760,38 @@ for a few seconds per trip and send the shape and stops only once.
 measured how late positions arrive and drew it that far behind, so everything on
 screen happened, and only the arrival time is a prediction."
 
-## ADR-0081: The accuracy page is a dashboard, with the published backtest checked into the web app
+## ADR-0081: The accuracy page is a dashboard
 
-**Status:** Provisional
+**Status:** Accepted
 
 **Decision.** "How accurate is this?" is three dashboard pages (Overview, Routes,
-Model). The current screen is named by the URL hash. The headline figures, the GPS
-model comparison and the changelog live in `web/src/data/backtest.ts`, copied from
-the README. Routes, the miss histogram and coverage still come from the API. The
-two charts are hand-written SVG and CSS, and Recharts is removed.
+Model). The current screen is named by the URL hash. Figures come from the API,
+except the GPS model comparison and the changelog, which live in
+`web/src/data/backtest.ts`. The charts are hand-written SVG and CSS, and Recharts
+is removed.
 
-**Why.** The API serves only the latest weekly run and scores MTS there without the
-clamp of ADR-0044, so it cannot supply the like-for-like headline. A hash needs no
-rewrite rule on CloudFront. Two small charts did not justify a chart library.
+**Why.** A hash needs no rewrite rule on CloudFront. Two small charts did not
+justify a chart library. The API does not serve the GPS model's scores.
 
-**Rejected.** Showing the live weekly run as the headline: current, but it flatters
-the model. A router dependency: five screens do not need one.
+**Rejected.** A router dependency: five screens do not need one.
 
-**What breaks.** The headline goes stale: a change to the README table must be made
-here too. The fix is for the API to serve clamped MTS and the GPS model's scores,
-after which the data file goes away. The live histogram and route table still
-compare against unclamped MTS, and the histogram counts each side on its own rows
-(against ADR-0043); both are labelled on the page until the query is changed.
+**What breaks.** The checked-in GPS figures go stale until the API serves them.
+
+## ADR-0082: The site scores every source with the model's clamp
+
+**Status:** Accepted
+
+**Decision.** The headline, route table and histogram read a view, `scored_errors`,
+that floors each signed error at minus the horizon (ADR-0044). The histogram is
+also restricted to arrivals every source scored (ADR-0043). Stored rows are
+unchanged, so replays, arrivals and the stop bias still use MTS as published.
+
+**Why.** The site compared a clamped model with unclamped MTS, which overstated the
+lead, most at one minute.
+
+**Rejected.** Clamping when rows are written: it would change the bias correction
+riders see, and lose what MTS actually said.
+
+**What breaks.** Migration 012 rebuilds only the week being shown; other days use
+the slower live query until summarised again. The GPS model's serving gate
+(ADR-0069) still compares with MTS as published.

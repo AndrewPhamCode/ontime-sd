@@ -1075,7 +1075,7 @@ def create_app(
             rows = await db().fetch(
                 f"""
                 with win as (
-                    select * from prediction_errors
+                    select * from scored_errors
                     where has_all_horizons
                       and ping_gap_seconds <= $3
                       and start_date between $1 and $2
@@ -1173,7 +1173,7 @@ def create_app(
             rows = await db().fetch(
                 f"""
                 with win as (
-                    select * from prediction_errors
+                    select * from scored_errors
                     where horizon_minutes = $3
                       and has_all_horizons
                       and ping_gap_seconds <= $4
@@ -1255,17 +1255,30 @@ def create_app(
                 ]
 
             band_sql, band_args = time_band_clause(time_band, 5)
+            # Matched population, as for the headline (ADR-0043): a histogram of
+            # MTS over more arrivals than the model is not a comparison.
             rows = await db().fetch(
                 f"""
+                with win as (
+                    select * from scored_errors
+                    where horizon_minutes = $3
+                      and has_all_horizons
+                      and ping_gap_seconds <= $4
+                      and start_date between $1 and $2
+                ),
+                present as (select count(distinct source) as sources from win),
+                matched as (
+                    select start_date, trip_id, stop_sequence
+                    from win
+                    group by 1, 2, 3
+                    having count(distinct source) = (select sources from present)
+                )
                 select source,
                        width_bucket(abs_error_seconds, 0, 600, 10) as bucket,
                        count(*) as n
-                from prediction_errors
-                where horizon_minutes = $3
-                  and has_all_horizons
-                  and ping_gap_seconds <= $4
-                  and start_date between $1 and $2
-                  {band_sql}
+                from win
+                join matched using (start_date, trip_id, stop_sequence)
+                where true {band_sql}
                 group by source, bucket
                 order by source, bucket
                 """,

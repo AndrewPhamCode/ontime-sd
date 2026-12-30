@@ -25,10 +25,12 @@ export function Metric({
   value,
   badge,
   note,
+  worse,
 }: {
   label: string;
   value: ReactNode;
   badge?: string;
+  worse?: boolean;
   note: string;
 }) {
   return (
@@ -36,7 +38,9 @@ export function Metric({
       <div className="dash-label">{label}</div>
       <div>
         <span className="dash-value">{value}</span>
-        {badge ? <span className="dash-badge">{badge}</span> : null}
+        {badge ? (
+          <span className={worse ? 'dash-badge worse' : 'dash-badge'}>{badge}</span>
+        ) : null}
       </div>
       <div className="dash-note">{note}</div>
     </div>

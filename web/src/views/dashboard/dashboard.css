@@ -438,3 +438,7 @@
     transition: none !important;
   }
 }
+.dash-badge.worse {
+  color: var(--dash-bad);
+  background: color-mix(in srgb, var(--dash-bad) 12%, transparent);
+}

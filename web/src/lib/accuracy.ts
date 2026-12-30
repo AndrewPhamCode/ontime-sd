@@ -1,4 +1,4 @@
-import type { DistributionBucket, RouteComparison } from '../api/client';
+import type { DistributionBucket, RouteComparison, SourceHorizon } from '../api/client';
 
 export const MISS_BANDS = ['<1', '1-2', '2-3', '3-4', '4-5', '5+'] as const;
 
@@ -6,8 +6,7 @@ export const MISS_BANDS = ['<1', '1-2', '2-3', '3-4', '4-5', '5+'] as const;
  *
  *  Summed rather than keyed by upper bound: the API sends the last finite bucket
  *  and the overflow with the same bound, so keying would drop one of them.
- *  A share of the source's own total, because the API counts each source on its
- *  own rows. */
+ *  As a share of the source's total. */
 export function missShares(
   buckets: readonly DistributionBucket[],
   source: string,
@@ -42,4 +41,36 @@ export function selectRoutes(
           ? gain(b) - gain(a)
           : gain(a) - gain(b),
     );
+}
+
+export interface LeadTime {
+  horizon: number;
+  mts: number;
+  ours: number;
+  mtsP90: number;
+  oursP90: number;
+  arrivals: number;
+}
+
+/** One row per horizon that both MTS and the model were scored at, nearest first. */
+export function leadTimes(rows: readonly SourceHorizon[]): LeadTime[] {
+  return rows
+    .filter((row) => row.source === 'mts')
+    .flatMap((mts) => {
+      const ours = rows.find(
+        (r) => r.source === 'lgbm' && r.horizon_minutes === mts.horizon_minutes,
+      );
+      if (!ours) return [];
+      return [
+        {
+          horizon: mts.horizon_minutes,
+          mts: mts.mae_seconds,
+          ours: ours.mae_seconds,
+          mtsP90: mts.p90_seconds,
+          oursP90: ours.p90_seconds,
+          arrivals: ours.n,
+        },
+      ];
+    })
+    .sort((a, b) => a.horizon - b.horizon);
 }

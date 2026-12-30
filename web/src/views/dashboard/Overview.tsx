@@ -1,7 +1,6 @@
 import { useMemo, useState } from 'react';
-import { api, type DistributionBucket } from '../../api/client';
-import { HEADLINE, PERIOD } from '../../data/backtest';
-import { MISS_BANDS, missShares } from '../../lib/accuracy';
+import { api, type DistributionBucket, type Headline } from '../../api/client';
+import { MISS_BANDS, leadTimes, missShares, type LeadTime } from '../../lib/accuracy';
 import { formatCount } from '../../lib/format';
 import { useApi } from '../../lib/useApi';
 import { useParams } from '../../settings/useParams';
@@ -10,24 +9,32 @@ import { Box, Choices, Metric, Status } from './ui';
 const W = 900;
 const H = 260;
 const x = (minutes: number) => 40 + ((minutes - 1) / 19) * (W - 80);
-const y = (seconds: number) => H - 30 - (seconds / 140) * (H - 50);
-const points = (key: 'mts' | 'ours') =>
-  HEADLINE.map((row) => `${x(row.horizon)},${y(row[key])}`).join(' ');
 
-function LeadTimeChart({ horizon }: { horizon: number }) {
-  const at = HEADLINE.find((row) => row.horizon === horizon)!;
+function LeadTimeChart({ rows, at }: { rows: LeadTime[]; at: LeadTime }) {
+  // Four equal steps, rounded up to a multiple of 35 s, starting at zero.
+  const top = 140 * Math.max(1, Math.ceil(Math.max(...rows.map((r) => r.mts)) / 140));
+  const y = (seconds: number) => H - 30 - (seconds / top) * (H - 50);
+  const points = (key: 'mts' | 'ours') =>
+    rows.map((row) => `${x(row.horizon)},${y(row[key])}`).join(' ');
+
   return (
     <svg
       className="dash-chart"
       viewBox={`0 0 ${W} ${H}`}
       role="img"
-      aria-label="Average miss by lead time. OnTime SD is below MTS at every point."
+      aria-label="Average miss by lead time, OnTime SD against MTS."
     >
-      {[0, 35, 70, 105, 140].map((tick) => (
-        <g key={tick}>
-          <line className="grid" x1={40} x2={W - 40} y1={y(tick)} y2={y(tick)} />
-          <text x={0} y={y(tick) + 4}>
-            {tick}s
+      {[0, 1, 2, 3, 4].map((step) => (
+        <g key={step}>
+          <line
+            className="grid"
+            x1={40}
+            x2={W - 40}
+            y1={y((step * top) / 4)}
+            y2={y((step * top) / 4)}
+          />
+          <text x={0} y={y((step * top) / 4) + 4}>
+            {(step * top) / 4}s
           </text>
         </g>
       ))}
@@ -35,12 +42,18 @@ function LeadTimeChart({ horizon }: { horizon: number }) {
         className="area"
         points={`${points('ours')} ${x(20)},${y(0)} ${x(1)},${y(0)}`}
       />
-      <line className="cursor" x1={x(horizon)} x2={x(horizon)} y1={y(140)} y2={y(0)} />
+      <line
+        className="cursor"
+        x1={x(at.horizon)}
+        x2={x(at.horizon)}
+        y1={y(top)}
+        y2={y(0)}
+      />
       <polyline className="line mts" points={points('mts')} />
       <polyline className="line ours" points={points('ours')} />
-      <circle className="dot mts" cx={x(horizon)} cy={y(at.mts)} r={5} />
-      <circle className="dot ours" cx={x(horizon)} cy={y(at.ours)} r={5} />
-      {HEADLINE.map((row) => (
+      <circle className="dot mts" cx={x(at.horizon)} cy={y(at.mts)} r={5} />
+      <circle className="dot ours" cx={x(at.horizon)} cy={y(at.ours)} r={5} />
+      {rows.map((row) => (
         <text key={row.horizon} x={x(row.horizon)} y={H - 8} textAnchor="middle">
           {row.horizon} min
         </text>
@@ -64,7 +77,7 @@ function Misses({ horizon }: { horizon: number }) {
   return (
     <Box
       title="How big are the misses?"
-      sub={`${horizon} min out, latest scored week. MTS as published, each side as a share of its own predictions.`}
+      sub={`${horizon} min out. Share of the same arrivals, scored both ways.`}
     >
       {data && data.length > 0 ? (
         <div className="dash-histogram">
@@ -90,19 +103,30 @@ function Misses({ horizon }: { horizon: number }) {
   );
 }
 
+/** "14% lower", or "3% higher" on a week we lose. */
+function lower(mts: number, ours: number): string {
+  const pct = Math.round(100 * (1 - ours / mts));
+  return `${Math.abs(pct)}% ${pct >= 0 ? 'lower' : 'higher'}`;
+}
+
 export function Overview() {
   const [horizon, setHorizon] = useState(20);
-  const at = HEADLINE.find((row) => row.horizon === horizon)!;
+  const params = useParams();
+  const { data, error, loading } = useApi<Headline>(() => api.headline(params), [params]);
+  const rows = leadTimes(data?.rows ?? []);
+  const at = rows.find((row) => row.horizon === horizon);
+  if (!data || !at) return <Status loading={loading} error={error} />;
+  const period = `${data.window.test_from} to ${data.window.test_to}`;
 
   return (
     <>
       <header className="dash-head">
         <h1>Prediction accuracy</h1>
-        <span>{PERIOD} · backtest</span>
+        <span>{period} · latest weekly test</span>
       </header>
       <Choices
         label="Lead time"
-        options={HEADLINE.map((row) => ({
+        options={rows.map((row) => ({
           value: row.horizon,
           label: `${row.horizon} min`,
         }))}
@@ -116,18 +140,20 @@ export function Overview() {
         <Metric
           label="Average miss"
           value={`${at.ours.toFixed(1)}s`}
-          badge={`${at.lowerPct}% lower`}
+          badge={lower(at.mts, at.ours)}
+          worse={at.ours > at.mts}
           note={`MTS: ${at.mts.toFixed(1)}s`}
         />
         <Metric
           label="Worst 10% miss"
-          value={`${at.oursP90}s`}
-          badge={`${Math.round(100 * (1 - at.oursP90 / at.mtsP90))}% lower`}
-          note={`MTS: ${at.mtsP90}s`}
+          value={`${Math.round(at.oursP90)}s`}
+          badge={lower(at.mtsP90, at.oursP90)}
+          worse={at.oursP90 > at.mtsP90}
+          note={`MTS: ${Math.round(at.mtsP90)}s`}
         />
         <Metric
-          label="Closer than MTS by"
-          value={`${(at.mts - at.ours).toFixed(1)}s`}
+          label={at.mts >= at.ours ? 'Closer than MTS by' : 'Further off than MTS by'}
+          value={`${Math.abs(at.mts - at.ours).toFixed(1)}s`}
           note="on average, per arrival"
         />
         <Metric
@@ -145,23 +171,26 @@ export function Overview() {
             <span className="ours">OnTime SD {at.ours.toFixed(1)}s</span>
             <span className="mts">MTS {at.mts.toFixed(1)}s</span>
           </div>
-          <LeadTimeChart horizon={horizon} />
+          <LeadTimeChart rows={rows} at={at} />
         </div>
       </Box>
       <div className="dash-row">
         <Misses horizon={horizon} />
-        <Box title="Every lead time" sub={`${PERIOD}, both sides corrected the same way.`}>
+        <Box
+          title="Every lead time"
+          sub="Neither side may predict an arrival before the moment it predicted."
+        >
           <table className="dash-table">
             <thead>
               <tr>
                 <th>Lead time</th>
                 <th>MTS</th>
                 <th>Ours</th>
-                <th>Lower by</th>
+                <th>Ours is</th>
               </tr>
             </thead>
             <tbody>
-              {HEADLINE.map((row) => (
+              {rows.map((row) => (
                 <tr key={row.horizon}>
                   <td>{row.horizon} min</td>
                   <td>{row.mts.toFixed(1)}s</td>
@@ -169,7 +198,11 @@ export function Overview() {
                     <b>{row.ours.toFixed(1)}s</b>
                   </td>
                   <td>
-                    <span className="dash-badge">{row.lowerPct}%</span>
+                    <span
+                      className={row.ours <= row.mts ? 'dash-badge' : 'dash-badge worse'}
+                    >
+                      {lower(row.mts, row.ours)}
+                    </span>
                   </td>
                 </tr>
               ))}
