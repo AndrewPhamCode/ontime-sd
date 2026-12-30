@@ -3759,3 +3759,26 @@ for a few seconds per trip and send the shape and stops only once.
 **In an interview.** "I could make it look live by guessing where the bus is. I
 measured how late positions arrive and drew it that far behind, so everything on
 screen happened, and only the arrival time is a prediction."
+
+## ADR-0081: The accuracy page is a dashboard, with the published backtest checked into the web app
+
+**Status:** Provisional
+
+**Decision.** "How accurate is this?" is three dashboard pages (Overview, Routes,
+Model). The current screen is named by the URL hash. The headline figures, the GPS
+model comparison and the changelog live in `web/src/data/backtest.ts`, copied from
+the README. Routes, the miss histogram and coverage still come from the API. The
+two charts are hand-written SVG and CSS, and Recharts is removed.
+
+**Why.** The API serves only the latest weekly run and scores MTS there without the
+clamp of ADR-0044, so it cannot supply the like-for-like headline. A hash needs no
+rewrite rule on CloudFront. Two small charts did not justify a chart library.
+
+**Rejected.** Showing the live weekly run as the headline: current, but it flatters
+the model. A router dependency: five screens do not need one.
+
+**What breaks.** The headline goes stale: a change to the README table must be made
+here too. The fix is for the API to serve clamped MTS and the GPS model's scores,
+after which the data file goes away. The live histogram and route table still
+compare against unclamped MTS, and the histogram counts each side on its own rows
+(against ADR-0043); both are labelled on the page until the query is changed.
