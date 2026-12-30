@@ -168,6 +168,42 @@ async def test_summary_matches_the_live_query_for_every_filter_and_band(
 
 
 @pytest.mark.usefixtures("clean")
+async def test_no_source_is_scored_as_arriving_before_it_predicted(db_pool: asyncpg.Pool) -> None:
+    """ADR-0044: every source gets the model's clamp, so the errors stay comparable."""
+    # Every prediction is 2000 s early, which puts all of them before their cutoff.
+    await _seed_rows(db_pool, error="-2000")
+
+    async def check() -> None:
+        for row in (await _get(db_pool, "/api/headline?max_ping_gap=180"))["rows"]:
+            assert row["mae_seconds"] == row["horizon_minutes"] * 60
+            assert row["bias_seconds"] == -row["horizon_minutes"] * 60
+
+    await check()
+    await refresh_headline_summary(db_pool, days_in(FIRST, LAST))
+    await check()
+
+
+@pytest.mark.usefixtures("clean")
+async def test_the_distribution_counts_the_same_arrivals_for_every_source(
+    db_pool: asyncpg.Pool,
+) -> None:
+    """ADR-0043 for the histogram. The seed leaves some keys without a model row."""
+    await _seed_rows(db_pool)
+
+    async def totals() -> dict[str, int]:
+        out: dict[str, int] = {}
+        for bucket in await _get(db_pool, "/api/error-distribution?horizon=10"):
+            out[bucket["source"]] = out.get(bucket["source"], 0) + bucket["n"]
+        return out
+
+    live = await totals()
+    assert len(live) == 3
+    assert len(set(live.values())) == 1
+    await refresh_headline_summary(db_pool, days_in(FIRST, LAST))
+    assert await totals() == live
+
+
+@pytest.mark.usefixtures("clean")
 async def test_the_summary_path_is_the_one_being_taken(db_pool: asyncpg.Pool) -> None:
     """Guards the test above against passing because both runs used the live query."""
     await _seed_rows(db_pool)

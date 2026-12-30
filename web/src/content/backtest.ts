@@ -1,63 +1,9 @@
-/** The published backtest, copied from README.md (test weeks Nov 9 to 22, 2026).
- *
- *  Checked in rather than fetched: the API serves only the latest weekly run, and
- *  scores MTS there without the clamp ADR-0044 gives both sides. These are the
- *  like-for-like figures. Change them only when the README's table changes. */
+/** Figures the API does not serve, copied from README.md and the ADRs. */
 
 export const PERIOD = 'Nov 9 to 22, 2026';
 
-export interface LeadTime {
-  horizon: number;
-  mts: number;
-  ours: number;
-  /** Rounded from unrounded errors, so it can differ from the rounded pair. */
-  lowerPct: number;
-  mtsP90: number;
-  oursP90: number;
-  arrivals: number;
-}
-
-export const HEADLINE: readonly LeadTime[] = [
-  {
-    horizon: 1,
-    mts: 42.5,
-    ours: 38.9,
-    lowerPct: 9,
-    mtsP90: 65,
-    oursP90: 64,
-    arrivals: 944858,
-  },
-  {
-    horizon: 5,
-    mts: 76.6,
-    ours: 64.6,
-    lowerPct: 16,
-    mtsP90: 159,
-    oursP90: 138,
-    arrivals: 928610,
-  },
-  {
-    horizon: 10,
-    mts: 97.0,
-    ours: 83.5,
-    lowerPct: 14,
-    mtsP90: 206,
-    oursP90: 177,
-    arrivals: 898314,
-  },
-  {
-    horizon: 20,
-    mts: 127.5,
-    ours: 110.2,
-    lowerPct: 14,
-    mtsP90: 276,
-    oursP90: 235,
-    arrivals: 782551,
-  },
-];
-
 /** The served GPS model against the headline model, on the same rows (ADR-0069).
- *  Its post-processing differs from HEADLINE, so never put MTS from there beside it. */
+ *  Its post-processing differs from the Overview's, so never put MTS from there beside it. */
 export const GPS_MODEL = [
   { horizon: 1, headline: 38.9, gps: 30.0 },
   { horizon: 5, headline: 64.7, gps: 54.7 },

@@ -31,7 +31,7 @@ export function Routes() {
     <>
       <header className="dash-head">
         <h1>Routes</h1>
-        <span>Latest scored week · MTS as published</span>
+        <span>Latest weekly test</span>
       </header>
       <div className="dash-filters">
         <input

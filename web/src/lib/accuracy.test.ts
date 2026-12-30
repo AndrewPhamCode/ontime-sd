@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { missShares, selectRoutes } from './accuracy';
+import { leadTimes, missShares, selectRoutes } from './accuracy';
 
 describe('missShares', () => {
   it('adds the overflow bucket to the last band instead of replacing it', () => {
@@ -38,5 +38,24 @@ describe('selectRoutes', () => {
 
   it('searches number and name', () => {
     expect(ids('name 3', 'busiest')).toEqual(['30']);
+  });
+});
+
+describe('leadTimes', () => {
+  const row = (source: string, horizon_minutes: number, mae_seconds: number) => ({
+    source,
+    horizon_minutes,
+    n: 10,
+    mae_seconds,
+    median_seconds: mae_seconds,
+    p90_seconds: mae_seconds * 2,
+    bias_seconds: 0,
+  });
+
+  it('pairs the two sources by horizon and drops a horizon missing either', () => {
+    const out = leadTimes([row('mts', 10, 100), row('lgbm', 10, 80), row('mts', 20, 120)]);
+    expect(out).toEqual([
+      { horizon: 10, mts: 100, ours: 80, mtsP90: 200, oursP90: 160, arrivals: 10 },
+    ]);
   });
 });

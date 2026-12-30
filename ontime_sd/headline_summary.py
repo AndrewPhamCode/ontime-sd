@@ -205,8 +205,8 @@ async def summarised_distribution(
 
     Buckets are width_bucket(abs_error, 0, 600, 10), so 1 to 10 are the minutes and
     11 is everything from ten minutes up. The summary keeps every error up to the cap
-    exactly and the overflow bin sits above 600 anyway, so this is exact. Unlike the
-    headline it is not restricted to the matched population, as the live query is not.
+    exactly and the overflow bin sits above 600 anyway, so this is exact. Restricted to
+    the matched population, as the headline and the live query are.
     """
     if max_ping_gap not in GAP_TIERS or not await _summary_covers(pool, first, last):
         return None
@@ -215,13 +215,18 @@ async def summarised_distribution(
     band_args = [] if time_band == "all" else [time_band]
     rows = await pool.fetch(
         f"""
+        with base as (
+            select source, time_band, key_sources, abs_error_bin, n
+            from headline_summary
+            where start_date between $1 and $2 and horizon_minutes = $3 and gap_tier <= $4
+        ),
+        present as (select count(distinct source) as sources from base)
         select source,
                case when abs_error_bin < 0 then 11
                     else width_bucket(abs_error_bin, 0, 600, 10) end as bucket,
                sum(n)::bigint as n
-        from headline_summary
-        where start_date between $1 and $2 and horizon_minutes = $3 and gap_tier <= $4
-              {band_sql}
+        from base
+        where key_sources = (select sources from present) {band_sql}
         group by 1, 2
         order by 1, 2
         """,

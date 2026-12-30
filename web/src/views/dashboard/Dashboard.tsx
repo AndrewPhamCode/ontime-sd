@@ -58,8 +58,8 @@ export function Dashboard({
           {isModified(settings) ? (
             <p className="dash-warn" role="status">
               Settings differ from the project defaults
-              {weakened.length > 0 ? `: ${weakened.join('; ')}` : ''}. Live figures follow
-              them; the backtest does not.
+              {weakened.length > 0 ? `: ${weakened.join('; ')}` : ''}, so these are not the
+              headline figures.
             </p>
           ) : null}
           {page === 'overview' ? <Overview /> : page === 'routes' ? <Routes /> : <Model />}
