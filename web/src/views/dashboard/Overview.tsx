@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { api, type DistributionBucket } from '../../api/client';
-import { HEADLINE, PERIOD } from '../../data/backtest';
+import { HEADLINE, PERIOD } from '../../content/backtest';
 import { MISS_BANDS, missShares } from '../../lib/accuracy';
 import { formatCount } from '../../lib/format';
 import { useApi } from '../../lib/useApi';

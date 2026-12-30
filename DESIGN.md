@@ -3766,7 +3766,7 @@ screen happened, and only the arrival time is a prediction."
 
 **Decision.** "How accurate is this?" is three dashboard pages (Overview, Routes,
 Model). The current screen is named by the URL hash. The headline figures, the GPS
-model comparison and the changelog live in `web/src/data/backtest.ts`, copied from
+model comparison and the changelog live in `web/src/content/backtest.ts`, copied from
 the README. Routes, the miss histogram and coverage still come from the API. The
 two charts are hand-written SVG and CSS, and Recharts is removed.
 

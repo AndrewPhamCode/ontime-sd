@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { api, type DataQuality, type ModelRun } from '../../api/client';
-import { CHANGELOG, GPS_MODEL, PERIOD, PIPELINE } from '../../data/backtest';
+import { CHANGELOG, GPS_MODEL, PERIOD, PIPELINE } from '../../content/backtest';
 import { formatCount } from '../../lib/format';
 import { useApi } from '../../lib/useApi';
 import { useParams } from '../../settings/useParams';
